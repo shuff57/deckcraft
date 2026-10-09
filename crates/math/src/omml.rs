@@ -1,7 +1,7 @@
 //! OMML (ECMA-376 Part 1, §22.1) reader and writer.
 
 use crate::xml::{self, XEl};
-use crate::{Math, Node, Seq};
+use crate::{Math, Node, Seq, Style};
 
 pub const OMML_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
@@ -22,6 +22,47 @@ fn push_text(out: &mut Seq, s: &str) {
     } else {
         out.push(Node::Text(s.to_string()));
     }
+}
+
+fn push_styled(out: &mut Seq, s: &str, style: Option<Style>) {
+    let Some(style) = style else { return push_text(out, s) };
+    if s.is_empty() {
+        return;
+    }
+    if let Some(Node::Styled { text, style: st }) = out.last_mut()
+        && *st == style
+    {
+        text.push_str(s);
+        return;
+    }
+    out.push(Node::Styled { text: s.to_string(), style });
+}
+
+fn run_style(e: &XEl) -> Option<Style> {
+    let pr = child(e, "rPr")?;
+    if let Some(n) = child(pr, "nor")
+        && !matches!(n.attr_local("val"), Some("0") | Some("false") | Some("off"))
+    {
+        return Some(Style::Normal);
+    }
+    match child(pr, "sty")?.attr_local("val") {
+        Some("p") => Some(Style::Plain),
+        Some("b") => Some(Style::Bold),
+        Some("bi") => Some(Style::BoldItalic),
+        _ => None,
+    }
+}
+
+/// The text of a sequence made only of text runs, if it is one.
+fn plain_text(s: &Seq) -> Option<String> {
+    let mut out = String::new();
+    for n in s {
+        match n {
+            Node::Text(t) | Node::Styled { text: t, .. } => out.push_str(t),
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn seq_of(e: &XEl, local: &str) -> Seq {
@@ -62,6 +103,8 @@ fn convert_el(e: &XEl, out: &mut Seq) {
                 convert_el(c, out);
             }
         }
+        // Paragraph properties are lifted into `Math::{para, jc}` by `convert_top`.
+        "oMathParaPr" => {}
         "r" => {
             let mut s = String::new();
             let mut other = false;
@@ -75,7 +118,7 @@ fn convert_el(e: &XEl, out: &mut Seq) {
             if other && s.is_empty() {
                 out.push(raw(e));
             } else {
-                push_text(out, &s);
+                push_styled(out, &s, run_style(e));
             }
         }
         "f" => out.push(Node::Frac { num: seq_of(e, "num"), den: seq_of(e, "den") }),
@@ -109,13 +152,31 @@ fn convert_el(e: &XEl, out: &mut Seq) {
             out.push(Node::Matrix { rows });
         }
         "func" => {
-            let name = child(e, "fName").map(|n| n.text()).unwrap_or_default();
-            out.push(Node::Func { name: name.trim().to_string(), body: seq_of(e, "e") });
+            let name = seq_of(e, "fName");
+            match plain_text(&name) {
+                Some(n) => out.push(Node::Func { name: n.trim().to_string(), body: seq_of(e, "e") }),
+                // A structured name (Word writes `lim` as a limLow here): keep it, then the body.
+                None => {
+                    out.extend(name);
+                    out.extend(seq_of(e, "e"));
+                }
+            }
         }
         "acc" => {
             let ch = val_of(e, "accPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{0302}');
             out.push(Node::Accent { ch, body: seq_of(e, "e") });
         }
+        "limLow" | "limUpp" => out.push(Node::Limit { lower: e.local() == "limLow", base: seq_of(e, "e"), lim: seq_of(e, "lim") }),
+        "eqArr" => out.push(Node::EqArr { rows: e.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect() }),
+        "sPre" => out.push(Node::PreScript { sub: seq_of(e, "sub"), sup: seq_of(e, "sup"), base: seq_of(e, "e") }),
+        "bar" => out.push(Node::Bar { top: val_of(e, "barPr", "pos").as_deref() == Some("top"), body: seq_of(e, "e") }),
+        "groupChr" => {
+            let ch = val_of(e, "groupChrPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{23DF}');
+            let top = val_of(e, "groupChrPr", "pos").as_deref() == Some("top");
+            out.push(Node::GroupChr { ch, top, body: seq_of(e, "e") });
+        }
+        "box" => out.push(Node::Boxed { border: false, body: seq_of(e, "e") }),
+        "borderBox" => out.push(Node::Boxed { border: true, body: seq_of(e, "e") }),
         // Run/paragraph properties and the like carry no content.
         "rPr" | "ctrlPr" => {}
         _ => out.push(raw(e)),
@@ -129,12 +190,20 @@ fn raw(e: &XEl) -> Node {
 }
 
 /// Top level: wrapper elements that are not OMML (for example `a14:m`) are looked through.
-fn convert_top(e: &XEl, out: &mut Seq, depth: usize) {
-    if is_math(e) || depth > crate::MAX_DEPTH {
-        convert_el(e, out);
+fn convert_top(e: &XEl, m: &mut Math, depth: usize) {
+    if is_math(e) && e.local() == "oMathPara" {
+        m.para = true;
+        if let Some(jc) = val_of(e, "oMathParaPr", "jc") {
+            m.jc = Some(jc);
+        }
+        for c in e.els() {
+            convert_el(c, &mut m.body);
+        }
+    } else if is_math(e) || depth > crate::MAX_DEPTH {
+        convert_el(e, &mut m.body);
     } else {
         for c in e.els() {
-            convert_top(c, out, depth + 1);
+            convert_top(c, m, depth + 1);
         }
     }
 }
@@ -143,11 +212,11 @@ fn convert_top(e: &XEl, out: &mut Seq, depth: usize) {
 /// become [`Node::Raw`] and malformed input yields what could be read.
 pub fn from_omml(xml_src: &str) -> Math {
     let roots = xml::parse(xml_src);
-    let mut body = Seq::new();
+    let mut m = Math::default();
     for r in &roots {
-        convert_top(r, &mut body, 0);
+        convert_top(r, &mut m, 0);
     }
-    Math { body }
+    m
 }
 
 // ---- writer -------------------------------------------------------------------------------
@@ -160,13 +229,17 @@ fn val(out: &mut String, tag: &str, v: &str) {
     out.push_str("\"/>");
 }
 
-fn run(out: &mut String, text: &str, plain: bool) {
+fn run(out: &mut String, text: &str, style: Option<Style>) {
     if text.is_empty() {
         return;
     }
     out.push_str("<m:r>");
-    if plain {
-        out.push_str("<m:rPr><m:sty m:val=\"p\"/></m:rPr>");
+    match style {
+        Some(Style::Plain) => out.push_str("<m:rPr><m:sty m:val=\"p\"/></m:rPr>"),
+        Some(Style::Bold) => out.push_str("<m:rPr><m:sty m:val=\"b\"/></m:rPr>"),
+        Some(Style::BoldItalic) => out.push_str("<m:rPr><m:sty m:val=\"bi\"/></m:rPr>"),
+        Some(Style::Normal) => out.push_str("<m:rPr><m:nor/></m:rPr>"),
+        None => {}
     }
     out.push_str("<m:t xml:space=\"preserve\">");
     xml::escape(text, out);
@@ -194,7 +267,8 @@ fn write_seq(out: &mut String, s: &[Node], depth: usize) {
 
 fn write_node(out: &mut String, n: &Node, depth: usize) {
     match n {
-        Node::Text(t) => run(out, t, false),
+        Node::Text(t) => run(out, t, None),
+        Node::Styled { text, style } => run(out, text, Some(*style)),
         Node::Frac { num, den } => {
             out.push_str("<m:f>");
             wrap(out, "num", num, depth);
@@ -236,6 +310,7 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
         Node::Nary { op, sub, sup, body } => {
             out.push_str("<m:nary><m:naryPr>");
             val(out, "chr", &op.to_string());
+            val(out, "limLoc", if matches!(op, '\u{222B}'..='\u{2233}') { "subSup" } else { "undOvr" });
             if sub.is_none() {
                 val(out, "subHide", "1");
             }
@@ -251,7 +326,9 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
         Node::Delim { open, close, sep, items } => {
             out.push_str("<m:d><m:dPr>");
             val(out, "begChr", open);
-            val(out, "sepChr", sep);
+            if items.len() > 1 {
+                val(out, "sepChr", sep);
+            }
             val(out, "endChr", close);
             out.push_str("</m:dPr>");
             if items.is_empty() {
@@ -275,7 +352,7 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
         }
         Node::Func { name, body } => {
             out.push_str("<m:func><m:fName>");
-            run(out, name, true);
+            run(out, name, Some(Style::Plain));
             out.push_str("</m:fName>");
             wrap(out, "e", body, depth);
             out.push_str("</m:func>");
@@ -287,17 +364,86 @@ fn write_node(out: &mut String, n: &Node, depth: usize) {
             wrap(out, "e", body, depth);
             out.push_str("</m:acc>");
         }
+        Node::Limit { lower, base, lim } => {
+            let tag = if *lower { "limLow" } else { "limUpp" };
+            out.push_str("<m:");
+            out.push_str(tag);
+            out.push('>');
+            wrap(out, "e", base, depth);
+            wrap(out, "lim", lim, depth);
+            out.push_str("</m:");
+            out.push_str(tag);
+            out.push('>');
+        }
+        Node::EqArr { rows } => {
+            out.push_str("<m:eqArr>");
+            if rows.is_empty() {
+                out.push_str("<m:e/>");
+            }
+            for r in rows {
+                wrap(out, "e", r, depth);
+            }
+            out.push_str("</m:eqArr>");
+        }
+        Node::PreScript { sub, sup, base } => {
+            out.push_str("<m:sPre>");
+            wrap(out, "sub", sub, depth);
+            wrap(out, "sup", sup, depth);
+            wrap(out, "e", base, depth);
+            out.push_str("</m:sPre>");
+        }
+        Node::Bar { top, body } => {
+            out.push_str("<m:bar><m:barPr>");
+            val(out, "pos", if *top { "top" } else { "bot" });
+            out.push_str("</m:barPr>");
+            wrap(out, "e", body, depth);
+            out.push_str("</m:bar>");
+        }
+        Node::GroupChr { ch, top, body } => {
+            out.push_str("<m:groupChr><m:groupChrPr>");
+            val(out, "chr", &ch.to_string());
+            val(out, "pos", if *top { "top" } else { "bot" });
+            out.push_str("</m:groupChrPr>");
+            wrap(out, "e", body, depth);
+            out.push_str("</m:groupChr>");
+        }
+        Node::Boxed { border, body } => {
+            let tag = if *border { "borderBox" } else { "box" };
+            out.push_str("<m:");
+            out.push_str(tag);
+            out.push('>');
+            wrap(out, "e", body, depth);
+            out.push_str("</m:");
+            out.push_str(tag);
+            out.push('>');
+        }
         Node::Raw(s) => out.push_str(s),
     }
 }
 
-/// Serialise to a standalone `<m:oMath xmlns:m="...">` element.
+/// Serialise to a standalone element carrying `xmlns:m`: `m:oMath`, or `m:oMathPara` (with its
+/// `m:oMathParaPr` as a sibling before the `m:oMath`, as the schema requires) for display math.
 pub fn to_omml(m: &Math) -> String {
     let mut out = String::new();
-    out.push_str("<m:oMath xmlns:m=\"");
-    out.push_str(OMML_NS);
-    out.push_str("\">");
+    if m.para {
+        out.push_str("<m:oMathPara xmlns:m=\"");
+        out.push_str(OMML_NS);
+        out.push_str("\">");
+        if let Some(jc) = &m.jc {
+            out.push_str("<m:oMathParaPr>");
+            val(&mut out, "jc", jc);
+            out.push_str("</m:oMathParaPr>");
+        }
+        out.push_str("<m:oMath>");
+    } else {
+        out.push_str("<m:oMath xmlns:m=\"");
+        out.push_str(OMML_NS);
+        out.push_str("\">");
+    }
     write_seq(&mut out, &m.body, 0);
     out.push_str("</m:oMath>");
+    if m.para {
+        out.push_str("</m:oMathPara>");
+    }
     out
 }

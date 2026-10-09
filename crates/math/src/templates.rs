@@ -1,6 +1,6 @@
 //! The template palette: structures with empty slots (`Text("")`) the dialog fills in.
 
-use crate::{Math, Node, Seq};
+use crate::{Math, Node, Seq, Style};
 
 /// One palette entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,10 +15,6 @@ fn slot() -> Seq {
     vec![Node::Text(String::new())]
 }
 
-fn t(s: &str) -> Seq {
-    vec![Node::Text(s.to_string())]
-}
-
 fn delim(open: &str, close: &str) -> Node {
     Node::Delim { open: open.into(), close: close.into(), sep: "|".into(), items: vec![slot()] }
 }
@@ -27,8 +23,10 @@ fn nary(op: char, limits: bool) -> Node {
     Node::Nary { op, sub: limits.then(slot), sup: limits.then(slot), body: slot() }
 }
 
+/// A parenthesised matrix (a bare grid reads as a mistake to most people).
 fn matrix(r: usize, c: usize) -> Node {
-    Node::Matrix { rows: (0..r).map(|_| (0..c).map(|_| slot()).collect()).collect() }
+    let grid = Node::Matrix { rows: (0..r).map(|_| (0..c).map(|_| slot()).collect()).collect() };
+    Node::Delim { open: "(".into(), close: ")".into(), sep: "|".into(), items: vec![vec![grid]] }
 }
 
 fn mk(id: &'static str, label: &'static str, group: &'static str, n: Node) -> Template {
@@ -61,7 +59,24 @@ pub fn templates() -> Vec<Template> {
         mk("tan", "Tangent", "Functions", func("tan")),
         mk("log", "Logarithm", "Functions", func("log")),
         mk("ln", "Natural log", "Functions", func("ln")),
-        mk("lim", "Limit", "Functions", Node::Func { name: "lim".into(), body: t("") }),
+        Template {
+            id: "lim",
+            label: "Limit",
+            group: "Functions",
+            math: Math::new(vec![
+                Node::Limit { lower: true, base: vec![Node::Styled { text: "lim".into(), style: Style::Plain }], lim: slot() },
+                Node::Text(String::new()),
+            ]),
+        },
+        mk(
+            "cases",
+            "Cases",
+            "Brackets",
+            Node::Delim { open: "{".into(), close: String::new(), sep: "|".into(), items: vec![vec![Node::EqArr { rows: vec![slot(), slot()] }]] },
+        ),
+        mk("overline", "Overline", "Accents", Node::Bar { top: true, body: slot() }),
+        mk("underline", "Underline", "Accents", Node::Bar { top: false, body: slot() }),
+        mk("overbrace", "Overbrace", "Accents", Node::GroupChr { ch: '\u{23DE}', top: true, body: slot() }),
         mk("hat", "Hat", "Accents", Node::Accent { ch: '\u{0302}', body: slot() }),
         mk("bar", "Bar", "Accents", Node::Accent { ch: '\u{0305}', body: slot() }),
         mk("vec", "Vector arrow", "Accents", Node::Accent { ch: '\u{20D7}', body: slot() }),

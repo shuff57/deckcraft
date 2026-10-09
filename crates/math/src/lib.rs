@@ -26,15 +26,31 @@ pub type Seq = Vec<Node>;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Math {
     pub body: Seq,
+    /// True when the source was an `m:oMathPara` (display equation); written back the same way.
+    pub para: bool,
+    /// Paragraph justification (`m:oMathParaPr/m:jc`), only meaningful with `para`.
+    pub jc: Option<String>,
 }
 
 impl Math {
     pub fn new(body: Seq) -> Self {
-        Math { body }
+        Math { body, para: false, jc: None }
     }
     pub fn is_empty(&self) -> bool {
         self.body.iter().all(|n| matches!(n, Node::Text(t) if t.is_empty()))
     }
+}
+
+/// Run style of a [`Node::Styled`] text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Style {
+    /// `m:sty p`: upright.
+    Plain,
+    Bold,
+    /// `m:sty bi`.
+    BoldItalic,
+    /// `m:nor`: normal text, not math.
+    Normal,
 }
 
 /// A node of the math tree.
@@ -58,6 +74,20 @@ pub enum Node {
     Func { name: String, body: Seq },
     /// Accent mark `ch` (a combining character) over `body`.
     Accent { ch: char, body: Seq },
+    /// Text with an explicit run style (`m:sty` / `m:nor`).
+    Styled { text: String, style: Style },
+    /// `m:limLow` (`lower`) or `m:limUpp`: a limit expression under or over `base`.
+    Limit { lower: bool, base: Seq, lim: Seq },
+    /// `m:eqArr`: a vertical array of equation lines.
+    EqArr { rows: Vec<Seq> },
+    /// `m:sPre`: scripts placed before the base.
+    PreScript { sub: Seq, sup: Seq, base: Seq },
+    /// `m:bar`: a line over (`top`) or under the body.
+    Bar { top: bool, body: Seq },
+    /// `m:groupChr`: a stretchy grouping character (brace, arrow) over or under the body.
+    GroupChr { ch: char, top: bool, body: Seq },
+    /// `m:box` (`border` false) or `m:borderBox`.
+    Boxed { border: bool, body: Seq },
     /// Unknown OMML element, kept verbatim so it survives a round trip.
     Raw(String),
 }

@@ -71,22 +71,116 @@ fn rich_tree_round_trips_omml() {
     assert_eq!(from_omml(&to_omml(&m)), m);
 }
 
+const NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+
+fn plain(s: &str) -> Node {
+    Node::Styled { text: s.into(), style: Style::Plain }
+}
+
 #[test]
 fn omml_imports_word_style_and_keeps_unknown_raw() {
-    let src = r#"<a14:m xmlns:a14="x"><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><a:rPr xmlns:a="y"/><m:t>x</m:t></m:r><m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e><m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limLow></m:oMath></m:oMathPara></a14:m>"#;
+    let src = r#"<a14:m xmlns:a14="x"><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><a:rPr xmlns:a="y"/><m:t>x</m:t></m:r><m:phant><m:e><m:r><m:t>n</m:t></m:r></m:e></m:phant></m:oMath></m:oMathPara></a14:m>"#;
     let m = from_omml(src);
     assert_eq!(m.body.len(), 2);
-    assert_eq!(m.body[0], Node::Text("x".into()));
+    assert_eq!(m.body[0], plain("x"));
     match &m.body[1] {
         Node::Raw(r) => {
-            assert!(r.starts_with("<m:limLow"));
+            assert!(r.starts_with("<m:phant"));
             assert!(r.contains("xmlns:m="), "namespace carried onto raw: {r}");
         }
         other => panic!("expected raw, got {other:?}"),
     }
-    // Raw is re-emitted verbatim and re-parses to the same thing.
-    let again = from_omml(&to_omml(&m));
-    assert_eq!(again, m);
+    // Raw is re-emitted verbatim and re-parses to the same thing; its text still prints.
+    assert_eq!(from_omml(&to_omml(&m)), m);
+    assert_eq!(to_linear(&m), "xn");
+}
+
+#[test]
+fn omml_para_props_are_lifted_not_raw() {
+    let src = format!(
+        r#"<m:oMathPara xmlns:m="{NS}"><m:oMathParaPr><m:jc m:val="left"/></m:oMathParaPr><m:oMath><m:r><m:t>a</m:t></m:r></m:oMath></m:oMathPara>"#
+    );
+    let m = from_omml(&src);
+    assert_eq!(m.body, txt("a"));
+    assert!(m.para);
+    assert_eq!(m.jc.as_deref(), Some("left"));
+    let out = to_omml(&m);
+    // Schema order: the paragraph properties are a sibling of m:oMath, never inside it.
+    assert!(out.starts_with(&format!("<m:oMathPara xmlns:m=\"{NS}\"><m:oMathParaPr><m:jc m:val=\"left\"/></m:oMathParaPr><m:oMath>")), "{out}");
+    assert!(!out.contains("<m:oMath><m:oMathParaPr"));
+    assert_eq!(from_omml(&out), m);
+}
+
+#[test]
+fn omml_word_lim_is_a_limit_not_raw() {
+    let src = format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:limLow><m:limLowPr/><m:e><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>lim</m:t></m:r></m:e><m:lim><m:r><m:t>x→0</m:t></m:r></m:lim></m:limLow><m:r><m:t>f</m:t></m:r></m:oMath>"#
+    );
+    let m = from_omml(&src);
+    assert_eq!(m.body, vec![Node::Limit { lower: true, base: vec![plain("lim")], lim: txt("x→0") }, Node::Text("f".into())]);
+    assert_eq!(to_linear(&m), "lim_(x→0)f");
+    assert_eq!(from_omml(&to_omml(&m)), m);
+    // A function whose name is a limLow (how Word nests `lim`) keeps both parts.
+    let f = format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:func><m:fName><m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e><m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limLow></m:fName><m:e><m:r><m:t>a</m:t></m:r></m:e></m:func></m:oMath>"#
+    );
+    let g = from_omml(&f);
+    assert_eq!(g.body.len(), 2);
+    assert!(matches!(g.body[0], Node::Limit { .. }));
+    assert_eq!(g.body[1], Node::Text("a".into()));
+}
+
+#[test]
+fn omml_other_word_structures_are_typed() {
+    let cases: [(&str, &str); 6] = [
+        ("eqArr", "<m:eqArr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:eqArr>"),
+        ("sPre", "<m:sPre><m:sub><m:r><m:t>1</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup><m:e><m:r><m:t>X</m:t></m:r></m:e></m:sPre>"),
+        ("bar", "<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr><m:e><m:r><m:t>z</m:t></m:r></m:e></m:bar>"),
+        ("groupChr", "<m:groupChr><m:e><m:r><m:t>q</m:t></m:r></m:e></m:groupChr>"),
+        ("box", "<m:box><m:e><m:r><m:t>q</m:t></m:r></m:e></m:box>"),
+        ("borderBox", "<m:borderBox><m:e><m:r><m:t>q</m:t></m:r></m:e></m:borderBox>"),
+    ];
+    for (name, frag) in cases {
+        let m = from_omml(&format!("<m:oMath xmlns:m=\"{NS}\">{frag}</m:oMath>"));
+        assert_eq!(m.body.len(), 1, "{name}");
+        assert!(!matches!(m.body[0], Node::Raw(_)), "{name} became raw");
+        assert_eq!(from_omml(&to_omml(&m)), m, "{name} round trip");
+    }
+    let m = from_omml(&format!("<m:oMath xmlns:m=\"{NS}\"><m:groupChr><m:e><m:r><m:t>q</m:t></m:r></m:e></m:groupChr></m:oMath>"));
+    assert_eq!(m.body, vec![Node::GroupChr { ch: '\u{23DF}', top: false, body: txt("q") }]);
+}
+
+#[test]
+fn omml_run_styles_are_kept() {
+    let src = format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>B</m:t></m:r><m:r><m:rPr><m:nor/></m:rPr><m:t> if </m:t></m:r><m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>Z</m:t></m:r><m:r><m:rPr><m:sty m:val="i"/></m:rPr><m:t>y</m:t></m:r></m:oMath>"#
+    );
+    let m = from_omml(&src);
+    assert_eq!(
+        m.body,
+        vec![
+            Node::Styled { text: "B".into(), style: Style::Bold },
+            Node::Styled { text: " if ".into(), style: Style::Normal },
+            Node::Styled { text: "Z".into(), style: Style::BoldItalic },
+            Node::Text("y".into()),
+        ]
+    );
+    let out = to_omml(&m);
+    assert!(out.contains("<m:rPr><m:sty m:val=\"b\"/></m:rPr>") && out.contains("<m:rPr><m:nor/></m:rPr>") && out.contains("<m:sty m:val=\"bi\"/>"));
+    assert_eq!(from_omml(&out), m);
+}
+
+#[test]
+fn omml_writer_shapes() {
+    // Single-item delimiters have no separator; nary carries limLoc.
+    let d = to_omml(&Math::new(vec![Node::Delim { open: "(".into(), close: ")".into(), sep: "|".into(), items: vec![txt("a")] }]));
+    assert!(d.contains("<m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr>"), "{d}");
+    let d2 = to_omml(&Math::new(vec![Node::Delim { open: "(".into(), close: ")".into(), sep: ",".into(), items: vec![txt("a"), txt("b")] }]));
+    assert!(d2.contains("<m:sepChr m:val=\",\"/>"));
+    let s = to_omml(&from_linear("sum_(i=1)^n(i)"));
+    assert!(s.contains("<m:chr m:val=\"∑\"/><m:limLoc m:val=\"undOvr\"/>"), "{s}");
+    let i = to_omml(&from_linear("int_0^1(x)"));
+    assert!(i.contains("<m:limLoc m:val=\"subSup\"/>"), "{i}");
 }
 
 #[test]
@@ -185,7 +279,7 @@ fn linear_big_structures() {
         }]
     );
     assert_eq!(from_linear("sin(x)").body, vec![Node::Func { name: "sin".into(), body: txt("x") }]);
-    assert_eq!(from_linear("sin x").body, txt("sin x"));
+    assert_eq!(from_linear("sin x").body, vec![Node::Func { name: "sin".into(), body: txt("x") }]);
     assert_eq!(from_linear("hat(v)").body, vec![Node::Accent { ch: '\u{0302}', body: txt("v") }]);
     assert_eq!(from_linear("■(1&2@3&4)").body, vec![Node::Matrix { rows: vec![vec![txt("1"), txt("2")], vec![txt("3"), txt("4")]] }]);
 }
@@ -229,4 +323,157 @@ fn serde_round_trip() {
     let m = from_linear("x^2/3");
     let s = format!("{m:?}");
     assert!(!s.is_empty());
+}
+
+// ---- spaced / ordinary typing --------------------------------------------------------------
+
+#[test]
+fn linear_spaced_fraction() {
+    let want = vec![Node::Text("x = ".into()), Node::Frac { num: from_linear("-b +- sqrt(b^2 - 4*a*c)").body, den: txt("2a") }];
+    assert_eq!(from_linear("x = (-b +- sqrt(b^2 - 4*a*c)) / (2a)").body, want);
+    assert_eq!(from_linear("x = (-b +- sqrt(b^2 - 4*a*c))/(2a)").body, want);
+    assert_eq!(from_linear("a / b").body, vec![Node::Frac { num: txt("a"), den: txt("b") }]);
+    assert_eq!(from_linear("1 + x / 2").body, vec![Node::Text("1 + ".into()), Node::Frac { num: txt("x"), den: txt("2") }]);
+    // No empty fraction on any spaced input.
+    for src in ["a /b", "a/ b", "(a+b) / c", "x = 1 / (1 + 1 / (1 + 1 / x))"] {
+        fn has_empty(s: &Seq) -> bool {
+            s.iter().any(|n| match n {
+                Node::Frac { num, den } => num.is_empty() || den.is_empty() || has_empty(num) || has_empty(den),
+                _ => false,
+            })
+        }
+        assert!(!has_empty(&from_linear(src).body), "{src}");
+    }
+}
+
+#[test]
+fn linear_coefficient_denominator() {
+    assert_eq!(from_linear("-b/2a").body, vec![Node::Text("-".into()), Node::Frac { num: txt("b"), den: txt("2a") }]);
+    assert_eq!(to_linear(&from_linear("1/2a")), "1/2a");
+}
+
+#[test]
+fn linear_spaced_big_operators() {
+    let xi = vec![Node::Script { base: txt("x"), sub: Some(txt("i")), sup: None }];
+    assert_eq!(
+        from_linear("sum_(i=1)^n i^2").body,
+        vec![Node::Nary {
+            op: '∑',
+            sub: Some(txt("i=1")),
+            sup: Some(txt("n")),
+            body: vec![Node::Script { base: txt("i"), sub: None, sup: Some(txt("2")) }]
+        }]
+    );
+    assert_eq!(from_linear("sum_(i=1)^n x_i").body, vec![Node::Nary { op: '∑', sub: Some(txt("i=1")), sup: Some(txt("n")), body: xi }]);
+    assert_eq!(
+        from_linear("int_0^1 x^2 dx").body,
+        vec![Node::Nary {
+            op: '∫',
+            sub: Some(txt("0")),
+            sup: Some(txt("1")),
+            body: vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("2")) }, Node::Text(" dx".into())]
+        }]
+    );
+    assert_eq!(from_linear("sqrt x").body, vec![Node::Rad { deg: None, body: txt("x") }]);
+    assert_eq!(from_linear("sqrt 2").body, vec![Node::Rad { deg: None, body: txt("2") }]);
+    assert_eq!(from_linear("sin x").body, vec![Node::Func { name: "sin".into(), body: txt("x") }]);
+    assert_eq!(from_linear("ln 2").body, vec![Node::Func { name: "ln".into(), body: txt("2") }]);
+}
+
+#[test]
+fn linear_limit_forms() {
+    let m = from_linear("lim_(x->0) sin(x)/x");
+    assert_eq!(
+        m.body,
+        vec![
+            Node::Limit { lower: true, base: vec![plain("lim")], lim: txt("x→0") },
+            Node::Text(" ".into()),
+            Node::Frac { num: vec![Node::Func { name: "sin".into(), body: txt("x") }], den: txt("x") },
+        ]
+    );
+    assert_eq!(to_linear(&from_linear("lim_(x->0)")), "lim_(x→0)");
+    assert_eq!(from_linear("lim_n a").body[0], Node::Limit { lower: true, base: vec![plain("lim")], lim: txt("n") });
+}
+
+#[test]
+fn linear_brackets_bars_matrices() {
+    let d = |o: &str, c: &str, x: &str| Node::Delim { open: o.into(), close: c.into(), sep: "|".into(), items: vec![txt(x)] };
+    assert_eq!(from_linear("[a,b]").body, vec![d("[", "]", "a,b")]);
+    assert_eq!(from_linear("|x|").body, vec![d("|", "|", "x")]);
+    assert_eq!(from_linear("|x| + |y|").body, vec![d("|", "|", "x"), Node::Text(" + ".into()), d("|", "|", "y")]);
+    assert_eq!(from_linear("P(A|B)").body, vec![Node::Text("P".into()), d("(", ")", "A|B")]);
+    assert_eq!(from_linear("a|b").body, txt("a|b"));
+    assert_eq!(from_linear("[a").body, txt("[a"));
+    let grid = Node::Matrix { rows: vec![vec![txt("1"), txt("2")], vec![txt("3"), txt("4")]] };
+    assert_eq!(
+        from_linear("matrix(1&2@3&4)").body,
+        vec![Node::Delim { open: "(".into(), close: ")".into(), sep: "|".into(), items: vec![vec![grid.clone()]] }]
+    );
+    assert_eq!(
+        from_linear("bmatrix(1&2@3&4)").body,
+        vec![Node::Delim { open: "[".into(), close: "]".into(), sep: "|".into(), items: vec![vec![grid.clone()]] }]
+    );
+    assert_eq!(from_linear("■(1&2@3&4)").body, vec![grid]);
+    assert_eq!(from_linear("█(a@b)").body, vec![Node::EqArr { rows: vec![txt("a"), txt("b")] }]);
+    for src in ["[a,b]", "|x|", "matrix(1&2@3&4)", "cases(x@y)", "█(a@b)", "overline(x)", "underbrace(x)", "boxed(x)"] {
+        let m = from_linear(src);
+        assert_eq!(from_linear(&to_linear(&m)), m, "{src}");
+    }
+}
+
+#[test]
+fn linear_latex_input() {
+    assert_eq!(from_linear("\\frac{a}{b}").body, vec![Node::Frac { num: txt("a"), den: txt("b") }]);
+    assert_eq!(from_linear("\\frac{a+b}{c}").body, vec![Node::Frac { num: txt("a+b"), den: txt("c") }]);
+    assert_eq!(from_linear("a \\leq b").body, txt("a ≤ b"));
+    assert_eq!(from_linear("a \\geq b \\neq c \\pm d \\cdot e").body, txt("a ≥ b ≠ c ± d · e"));
+    assert_eq!(from_linear("\\sqrt{x}").body, vec![Node::Rad { deg: None, body: txt("x") }]);
+    assert_eq!(from_linear("\\sqrt[3]{x+1}").body, vec![Node::Rad { deg: Some(txt("3")), body: txt("x+1") }]);
+    assert_eq!(from_linear("x^{n+1}").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("n+1")) }]);
+    assert_eq!(from_linear("\\sum_{i=1}^{n} i").body, vec![Node::Nary { op: '∑', sub: Some(txt("i=1")), sup: Some(txt("n")), body: txt("i") }]);
+    assert_eq!(from_linear("\\alpha + \\pi").body, txt("α + π"));
+    assert_eq!(from_linear("\\sin\\theta").body, vec![Node::Func { name: "sin".into(), body: txt("θ") }]);
+    assert_eq!(from_linear("\\text{if }x").body, vec![Node::Styled { text: "if ".into(), style: Style::Normal }, Node::Text("x".into())]);
+    assert_eq!(from_linear("\\left( a \\right)").body.len(), 1);
+    assert_eq!(from_linear("\\{ a \\}").body, vec![Node::Delim { open: "{".into(), close: "}".into(), sep: "|".into(), items: vec![txt(" a ")] }]);
+    assert_eq!(from_linear("\\lim_{x\\to0} f").body[0], Node::Limit { lower: true, base: vec![plain("lim")], lim: txt("x→0") });
+    // Unknown commands and dangling backslashes stay as text.
+    assert_eq!(from_linear("\\foo").body, txt("foo"));
+    assert_eq!(from_linear("a\\").body, txt("a\\"));
+    // Deeply nested commands are bounded.
+    let _ = from_linear(&"\\frac".repeat(5000));
+    let _ = from_linear(&"\\sqrt".repeat(5000));
+    let _ = from_linear(&"{".repeat(5000));
+    let _ = from_linear(&"\\{".repeat(5000));
+    let _ = from_linear(&"|".repeat(5000));
+    let _ = from_linear(&"[".repeat(5000));
+}
+
+#[test]
+fn linear_escapes_round_trip() {
+    let m = Math::new(vec![Node::Text("a{b".into())]);
+    assert_eq!(to_linear(&m), "a\\{b");
+    assert_eq!(from_linear(&to_linear(&m)), m);
+    let b = Math::new(vec![Node::Text("c\\d".into())]);
+    assert_eq!(from_linear(&to_linear(&b)), b);
+    let brace = Node::Delim { open: "{".into(), close: "}".into(), sep: "|".into(), items: vec![txt("x")] };
+    assert_eq!(from_linear(&to_linear(&Math::new(vec![brace.clone()]))).body, vec![brace]);
+}
+
+#[test]
+fn frac_followed_by_letters_does_not_fuse() {
+    let m = Math::new(vec![Node::Frac { num: txt("x"), den: txt("2") }, Node::Text("a".into())]);
+    assert_eq!(to_linear(&m), "x/(2)a");
+    assert_eq!(from_linear(&to_linear(&m)).body, vec![Node::Frac { num: txt("x"), den: txt("2") }, Node::Text("a".into())]);
+}
+
+#[test]
+fn templates_matrices_are_parenthesised() {
+    let m = template("matrix2").map(|t| t.math);
+    let Some(Math { body, .. }) = m else { panic!("no matrix2") };
+    assert!(matches!(body.as_slice(), [Node::Delim { open, close, .. }] if open == "(" && close == ")"));
+    assert!(template("lim").is_some() && template("cases").is_some());
+    for t in templates() {
+        assert!(!to_omml(&t.math).contains("<m:oMath><m:oMathParaPr"));
+    }
 }
