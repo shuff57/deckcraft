@@ -221,7 +221,7 @@ fn omml_run_styles_are_kept() {
             Node::Styled { text: "Z".into(), style: Style::BoldItalic },
             // `sty i` is not modelled: kept as a preserved property.
             Node::Props {
-                extra: Extra { pr: vec![("sty".into(), "<m:sty m:val=\"i\"/>".into())], side: vec![] },
+                extra: Extra { pr: vec![("sty".into(), "<m:sty m:val=\"i\"/>".into())], side: vec![], ..Default::default() },
                 node: Box::new(Node::Text("y".into())),
             },
         ]
@@ -997,4 +997,59 @@ fn hidden_part_with_content_is_kept() {
         "<m:oMath {NS_HDR}><m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e></m:rad></m:oMath>"
     );
     assert!(to_omml(&from_omml(&src)).contains(">3<"));
+}
+
+fn wrap_m(inner: &str) -> String {
+    format!(r#"<m:oMath xmlns:m="{NS}" xmlns:w="urn:w" xmlns:x="urn:x">{inner}</m:oMath>"#)
+}
+
+fn assert_stable(src: &str) -> String {
+    let m = from_omml(src);
+    let out = to_omml(&m);
+    assert_eq!(from_omml(&out), m, "{out}");
+    assert_eq!(to_omml(&from_omml(&out)), out);
+    out
+}
+
+#[test]
+fn run_with_sym_br_tab_cr_is_kept_whole() {
+    for inner in [r#"<m:sym m:font="Wingdings" m:char="F0E0"/>"#, "<m:br/>", "<m:tab/>", "<m:cr/>"] {
+        let out = assert_stable(&wrap_m(&format!("<m:r><m:t>a</m:t>{inner}<m:t>b</m:t></m:r>")));
+        assert!(out.contains(inner), "{inner} lost: {out}");
+    }
+}
+
+#[test]
+fn foreign_children_and_attributes_on_structural_elements_survive() {
+    let out = assert_stable(&wrap_m(
+        r#"<m:f w:keep="1" plain="p"><m:num><m:r><m:t>a</m:t></m:r></m:num><x:odd q="1">t</x:odd><m:den><m:r><m:t>b</m:t></m:r></m:den><m:weird/></m:f>"#,
+    ));
+    for needle in ["xmlns:w=\"urn:w\"", "w:keep=\"1\"", "plain=\"p\"", "<x:odd", "<m:weird/>"] {
+        assert!(out.contains(needle), "{needle} lost: {out}");
+    }
+    assert_eq!(out.matches("<m:f ").count(), 1);
+}
+
+#[test]
+fn hidden_limit_with_content_stays_hidden() {
+    let out = assert_stable(&wrap_m(
+        r#"<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e></m:rad><m:nary><m:naryPr><m:subHide m:val="1"/></m:naryPr><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup/><m:e/></m:nary>"#,
+    ));
+    assert!(out.contains("degHide") && out.contains("subHide"), "{out}");
+    assert!(out.contains(">3<") && out.contains(">i<"), "{out}");
+}
+
+#[test]
+fn sibling_omath_each_declare_the_namespace() {
+    let out = to_omml(&from_omml(&format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:r><m:t>a</m:t></m:r></m:oMath><m:oMath xmlns:m="{NS}"><m:r><m:t>b</m:t></m:r></m:oMath>"#
+    )));
+    assert_eq!(out.matches("<m:oMath ").count(), 2, "{out}");
+    assert!(out.matches("xmlns:m=").count() >= 2);
+    assert_stable(&out);
+}
+
+#[test]
+fn func_without_fname_is_idempotent() {
+    assert_stable(&wrap_m(r#"<m:func><m:e><m:r><m:t>x</m:t></m:r></m:e></m:func>"#));
 }

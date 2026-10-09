@@ -108,11 +108,17 @@ pub struct Extra {
     pub pr: Vec<(String, String)>,
     /// Run only: sibling elements other than `m:rPr` and `m:t` (for example `w:rPr`), verbatim.
     pub side: Vec<String>,
+    /// Attributes of the element itself, as ` name="value"` text ready to write.
+    #[serde(default)]
+    pub attrs: String,
+    /// Children of a structural element that the tree does not model, verbatim.
+    #[serde(default)]
+    pub tail: Vec<String>,
 }
 
 impl Extra {
     pub fn is_empty(&self) -> bool {
-        self.pr.is_empty() && self.side.is_empty()
+        self.pr.is_empty() && self.side.is_empty() && self.attrs.is_empty() && self.tail.is_empty()
     }
 }
 

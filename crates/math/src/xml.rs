@@ -152,6 +152,66 @@ pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
     out.push('>');
 }
 
+/// The attributes of `e` as ` name="value"` text, for re-emission on a rewritten element whose
+/// name is `m:*` under a root that declares `xmlns:m`. Declarations of the OMML namespace are
+/// dropped (attributes in it are renamed to `m:`), a declaration an attribute needs is added from
+/// the inherited set, and an attribute whose prefix is unbound is left out.
+pub fn start_extras(e: &XEl, omml_ns: &str) -> String {
+    if e.ns_lost {
+        return String::new();
+    }
+    let lookup = |p: &str| -> Option<&str> {
+        let key = format!("xmlns:{p}");
+        e.attrs
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| e.inherited_ns.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str()))
+    };
+    let mut decls = String::new();
+    let mut attrs = String::new();
+    for (k, v) in &e.attrs {
+        if !valid_name(k) {
+            continue;
+        }
+        let put = |name: &str, out: &mut String| {
+            out.push(' ');
+            out.push_str(name);
+            out.push_str("=\"");
+            escape_attr(v, out);
+            out.push('"');
+        };
+        if let Some(p) = k.strip_prefix("xmlns:") {
+            if v != omml_ns && p != "m" {
+                put(k, &mut decls);
+            }
+        } else if k == "xmlns" {
+            // A default namespace would change the meaning of the rewritten element.
+        } else if let Some((p, l)) = k.split_once(':') {
+            if p == "xml" {
+                put(k, &mut attrs);
+            } else {
+                match lookup(p) {
+                    Some(ns) if ns == omml_ns => put(&format!("m:{l}"), &mut attrs),
+                    Some(ns) => {
+                        if !e.attrs.iter().any(|(ak, _)| ak.strip_prefix("xmlns:") == Some(p)) && !decls.contains(&format!(" xmlns:{p}=")) {
+                            decls.push_str(&format!(" xmlns:{p}=\""));
+                            escape_attr(ns, &mut decls);
+                            decls.push('"');
+                        }
+                        put(k, &mut attrs);
+                    }
+                    None if p == "m" => put(k, &mut attrs),
+                    None => {}
+                }
+            }
+        } else {
+            put(k, &mut attrs);
+        }
+    }
+    decls + &attrs
+}
+
 fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
     let name = String::from_utf8_lossy(b.name().as_ref()).into_owned();
     let mut attrs = vec![];
