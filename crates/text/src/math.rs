@@ -709,7 +709,7 @@ impl Lay {
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = self.hbar(sz);
         // TeX clearance under the bar, so nested bars stay visibly apart.
-        let bar_top = body.asc + 0.22 * sz + t;
+        let bar_top = body.asc + 0.17 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
@@ -718,12 +718,13 @@ impl Lay {
         // the down stroke, the up stroke and the vinculum, joined without seams.
         let top = -bar_top;
         let left = 0.04 * sz + t;
-        let tall = (0.55 * sz).min(total * 0.5);
+        // The check mark grows with the root: its down stroke is about half the total height.
+        let tall = (0.5 * total).max(0.5 * sz).min(total * 0.75);
         let hook_y = bottom - tall;
         let c0 = (pre + left, hook_y + 0.05 * sz);
         let c1 = (c0.0 + 0.09 * sz, hook_y);
-        let c2 = (c1.0 + 0.12 * sz + 0.1 * tall, bottom - t / 2.0);
-        let dxu = 0.22 * sz + 0.16 * (total - tall).clamp(0.0, 3.0 * sz);
+        let c2 = (c1.0 + 0.1 * sz + 0.16 * tall, bottom - t / 2.0);
+        let dxu = 0.2 * sz + 0.2 * (total - tall).clamp(0.0, 3.0 * sz);
         let c3 = (c2.0 + dxu, top + t / 2.0);
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
