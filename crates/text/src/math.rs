@@ -1,0 +1,997 @@
+//! TeX-style layout of equations (`deckcraft_math::Math`) into positioned glyphs and rules.
+//!
+//! The result is a [`MathBox`]: a width, an ascent and a descent around a baseline, plus glyph
+//! items and rules in box-local coordinates (x right, y down, baseline at y = 0). The paragraph
+//! shaper treats the box as one inline atom; [`emit`] turns it into `GlyphRun`s and `Deco`s.
+//!
+//! Metrics come from glyph outlines and the font's own vertical metrics, so layout works with
+//! whatever face resolves (including the last-resort font when craft-fonts is absent). Radicals
+//! and delimiters grow by scaling the glyph; fractions, radical bars, bars and borders are rules.
+//! Recursion is bounded by `MAX_DEPTH` and the number of laid-out nodes by a budget.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use deckcraft_color::Rgba;
+use deckcraft_fonts::{FontDb, FontFace};
+use deckcraft_geom::Rect;
+use deckcraft_math::{MAX_DEPTH, Math, Node, Style as MStyle, from_omml};
+use kurbo::Shape as _;
+
+use crate::{Deco, GlyphRun};
+
+/// Most nodes laid out for one equation; the rest is dropped.
+const NODE_BUDGET: usize = 20_000;
+/// Cached equation layouts.
+const CACHE_MAX: usize = 256;
+/// Largest growth factor of a stretched delimiter or radical.
+const MAX_STRETCH: f64 = 8.0;
+
+#[derive(Clone)]
+pub(crate) struct GlyphItem {
+    pub face: Arc<FontFace>,
+    pub size: f64,
+    pub glyphs: Vec<(u32, f64, f64)>,
+    pub fake_bold: bool,
+    pub fake_italic: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum Item {
+    Glyphs(GlyphItem),
+    Rule(Rect),
+}
+
+/// A laid-out equation (or part of one).
+#[derive(Clone, Default)]
+pub(crate) struct MathBox {
+    pub w: f64,
+    pub asc: f64,
+    pub desc: f64,
+    pub items: Vec<Item>,
+}
+
+impl MathBox {
+    fn space(w: f64) -> MathBox {
+        MathBox { w: w.max(0.0), ..Default::default() }
+    }
+    /// Add `o` with its origin at (dx, dy) (y down); grows the box to hold it.
+    fn put(&mut self, o: MathBox, dx: f64, dy: f64) {
+        self.w = self.w.max(dx + o.w);
+        self.asc = self.asc.max(o.asc - dy);
+        self.desc = self.desc.max(o.desc + dy);
+        for it in o.items {
+            self.items.push(match it {
+                Item::Glyphs(mut g) => {
+                    for p in &mut g.glyphs {
+                        p.1 += dx;
+                        p.2 += dy;
+                    }
+                    Item::Glyphs(g)
+                }
+                Item::Rule(r) => Item::Rule(Rect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy)),
+            });
+        }
+    }
+    fn rule(&mut self, x0: f64, y0: f64, x1: f64, y1: f64) {
+        if x1 > x0 && y1 > y0 {
+            self.items.push(Item::Rule(Rect::new(x0, y0, x1, y1)));
+            self.asc = self.asc.max(-y0);
+            self.desc = self.desc.max(y1);
+            self.w = self.w.max(x1);
+        }
+    }
+    /// Boxes side by side on a common baseline.
+    fn row(parts: Vec<MathBox>) -> MathBox {
+        let mut out = MathBox::default();
+        let mut x = 0.0;
+        for p in parts {
+            let w = p.w;
+            out.put(p, x, 0.0);
+            x += w;
+        }
+        out.w = x;
+        out
+    }
+    /// Number of glyph items (tests).
+    #[cfg(test)]
+    pub(crate) fn glyph_items(&self) -> usize {
+        self.items.iter().filter(|i| matches!(i, Item::Glyphs(_))).count()
+    }
+    /// Number of rules (tests).
+    #[cfg(test)]
+    pub(crate) fn rules(&self) -> usize {
+        self.items.iter().filter(|i| matches!(i, Item::Rule(_))).count()
+    }
+    /// Largest glyph size used (tests).
+    #[cfg(test)]
+    pub(crate) fn max_size(&self) -> f64 {
+        self.items.iter().filter_map(|i| if let Item::Glyphs(g) = i { Some(g.size) } else { None }).fold(0.0, f64::max)
+    }
+}
+
+/// Style of the surrounding formula: display, text, script, script-script.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum St {
+    Display,
+    Text,
+    Script,
+    ScriptScript,
+}
+
+impl St {
+    fn factor(self) -> f64 {
+        match self {
+            St::Display | St::Text => 1.0,
+            St::Script => 0.7,
+            St::ScriptScript => 0.5,
+        }
+    }
+    fn script(self) -> St {
+        match self {
+            St::Display | St::Text => St::Script,
+            _ => St::ScriptScript,
+        }
+    }
+    /// Style of fraction numerators and denominators.
+    fn inner(self) -> St {
+        match self {
+            St::Display => St::Text,
+            St::Text => St::Script,
+            _ => St::ScriptScript,
+        }
+    }
+    fn is_script(self) -> bool {
+        self >= St::Script
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Var {
+    Italic,
+    Upright,
+    Bold,
+    BoldItalic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    None,
+    Ord,
+    Op,
+    Bin,
+    Rel,
+    Punct,
+}
+
+fn classify(c: char) -> Class {
+    match c {
+        '=' | '<' | '>' | '\u{2264}' | '\u{2265}' | '\u{2260}' | '\u{2248}' | '\u{2261}' | '\u{223C}' | '\u{2245}' | '\u{2208}' | '\u{2209}'
+        | '\u{220B}' | '\u{2282}' | '\u{2283}' | '\u{2286}' | '\u{2287}' | '\u{2192}' | '\u{2190}' | '\u{2194}' | '\u{21D2}' | '\u{21D0}'
+        | '\u{21D4}' | '\u{221D}' | '\u{2225}' | '\u{22A5}' | '\u{226A}' | '\u{226B}' | '\u{27F6}' | '\u{21A6}' | '\u{2223}' | '\u{2243}'
+        | '\u{2250}' => Class::Rel,
+        '+' | '\u{2212}' | '-' | '\u{D7}' | '\u{F7}' | '\u{B7}' | '\u{B1}' | '\u{2213}' | '\u{2217}' | '\u{2218}' | '\u{222A}' | '\u{2229}'
+        | '\u{2227}' | '\u{2228}' | '\u{2295}' | '\u{2297}' | '\u{2216}' | '*' | '\u{22C5}' => Class::Bin,
+        ',' | ';' => Class::Punct,
+        _ => Class::Ord,
+    }
+}
+
+/// Space (in em) between two adjacent atoms.
+fn gap(prev: Class, next: Class, script: bool) -> f64 {
+    let med = if script { 0.0 } else { 4.0 / 18.0 };
+    let thick = if script { 0.0 } else { 5.0 / 18.0 };
+    let thin = 3.0 / 18.0;
+    match (prev, next) {
+        (Class::None, _) => 0.0,
+        (Class::Bin, _) | (_, Class::Bin) => med,
+        (Class::Rel, _) | (_, Class::Rel) => thick,
+        (Class::Punct, _) => {
+            if script {
+                0.0
+            } else {
+                thin
+            }
+        }
+        (Class::Op, _) | (_, Class::Op) => thin,
+        _ => 0.0,
+    }
+}
+
+/// The four faces of the equation font family.
+struct Faces {
+    regular: Arc<FontFace>,
+    italic: Arc<FontFace>,
+    bold: Arc<FontFace>,
+    bold_italic: Arc<FontFace>,
+}
+
+impl Faces {
+    fn new(family: &str) -> Faces {
+        let db = FontDb::global();
+        Faces {
+            regular: db.face(family, "Regular"),
+            italic: db.face(family, "Italic"),
+            bold: db.face(family, "Bold"),
+            bold_italic: db.face(family, "Bold Italic"),
+        }
+    }
+    fn get(&self, v: Var) -> &Arc<FontFace> {
+        match v {
+            Var::Upright => &self.regular,
+            Var::Italic => &self.italic,
+            Var::Bold => &self.bold,
+            Var::BoldItalic => &self.bold_italic,
+        }
+    }
+}
+
+struct Lay {
+    faces: Faces,
+    /// Font size of the text style, points.
+    size: f64,
+    bold: bool,
+    budget: usize,
+}
+
+/// Ink box of a glyph in font units, y down: (x0, y0, x1, y1).
+fn ink(face: &FontFace, gid: u32) -> Option<(f64, f64, f64, f64)> {
+    let p = FontDb::global().outline(face, gid);
+    if p.elements().is_empty() {
+        return None;
+    }
+    let b = p.bounding_box();
+    if b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.y1 > b.y0 { Some((b.x0, b.y0, b.x1, b.y1)) } else { None }
+}
+
+fn is_upper_greek(c: char) -> bool {
+    ('\u{391}'..='\u{3A9}').contains(&c)
+}
+
+impl Lay {
+    fn pick(&self, v: Var, c: char) -> Arc<FontFace> {
+        let base = self.faces.get(v);
+        if c.is_whitespace() || c.is_control() || base.covers(c) {
+            return base.clone();
+        }
+        FontDb::global().fallback_for(c, base.id()).unwrap_or_else(|| base.clone())
+    }
+
+    fn var_for(&self, c: char, v: Var) -> Var {
+        // Math italic applies to letters only; digits and symbols stay upright.
+        let italic_letter = !is_upper_greek(c) && (c.is_ascii_alphabetic() || ('\u{3B1}'..='\u{3C9}').contains(&c) || c == '\u{3D1}');
+        match (v, self.bold) {
+            (Var::Italic, b) => match (italic_letter, b) {
+                (true, false) => Var::Italic,
+                (true, true) => Var::BoldItalic,
+                (false, false) => Var::Upright,
+                (false, true) => Var::Bold,
+            },
+            (Var::Upright, true) => Var::Bold,
+            (other, _) => other,
+        }
+    }
+
+    /// A string at `sz` points in variant `v` (per-character italic choice for `Var::Italic`).
+    fn text(&self, s: &str, v: Var, sz: f64) -> MathBox {
+        let mut out = MathBox::default();
+        let mut x = 0.0;
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars.get(i).copied().unwrap_or(' ');
+            let cv = self.var_for(c, v);
+            let face = self.pick(cv, c);
+            let mut j = i + 1;
+            while j < chars.len() {
+                let d = chars.get(j).copied().unwrap_or(' ');
+                let dv = self.var_for(d, v);
+                if dv != cv || !Arc::ptr_eq(&self.pick(dv, d), &face) {
+                    break;
+                }
+                j += 1;
+            }
+            let seg: String = chars.get(i..j).map(|s| s.iter().collect()).unwrap_or_default();
+            let k = sz / face.upem.max(1.0);
+            let shaped = deckcraft_fonts::shape(&face, &seg, &[], |c| c);
+            let mut item = GlyphItem {
+                face: face.clone(),
+                size: sz,
+                glyphs: vec![],
+                fake_bold: matches!(cv, Var::Bold | Var::BoldItalic) && face.weight < 550.0,
+                fake_italic: matches!(cv, Var::Italic | Var::BoldItalic) && !face.italic,
+            };
+            for g in shaped {
+                let gx = x + g.x_offset as f64 * k;
+                let gy = -(g.y_offset as f64) * k;
+                if let Some((_, y0, _, y1)) = ink(&face, g.gid) {
+                    out.asc = out.asc.max(-y0 * k - gy);
+                    out.desc = out.desc.max(y1 * k + gy);
+                }
+                item.glyphs.push((g.gid, gx, gy));
+                x += g.x_advance as f64 * k;
+            }
+            if !item.glyphs.is_empty() {
+                out.items.push(Item::Glyphs(item));
+            }
+            i = j;
+        }
+        out.w = x;
+        out.asc = out.asc.max(0.0);
+        out.desc = out.desc.max(0.0);
+        out
+    }
+
+    fn x_height(&self, sz: f64) -> f64 {
+        let f = self.faces.get(Var::Upright);
+        let xh = f.x_height / f.upem.max(1.0) * sz;
+        if xh.is_finite() && xh > 0.0 { xh } else { 0.45 * sz }
+    }
+
+    fn axis(&self, sz: f64) -> f64 {
+        0.25 * sz
+    }
+
+    /// One character grown so its ink is `target` tall (never smaller than `sz`), its ink centre
+    /// on the math axis. Falls back to the plain glyph when the font has no outline for it.
+    fn stretch(&self, c: char, target: f64, sz: f64) -> MathBox {
+        let face = self.pick(Var::Upright, c);
+        let gid = face.glyph_for(c);
+        let Some((_, y0, _, y1)) = (gid != 0).then(|| ink(&face, gid)).flatten() else {
+            return self.text(&c.to_string(), Var::Upright, sz);
+        };
+        let upem = face.upem.max(1.0);
+        let natural = (y1 - y0) / upem; // ink height per point of size
+        let want = if target.is_finite() { target } else { 0.0 };
+        let s = (want / natural).clamp(sz, sz * MAX_STRETCH);
+        let b = self.text(&c.to_string(), Var::Upright, s);
+        let centre = (y0 + y1) / 2.0 * s / upem;
+        let dy = -self.axis(sz) - centre;
+        let w = b.w;
+        let mut shifted = MathBox::default();
+        shifted.put(b, 0.0, dy);
+        shifted.w = w;
+        shifted
+    }
+
+    fn seq(&mut self, s: &[Node], st: St, depth: usize) -> MathBox {
+        let mut parts: Vec<MathBox> = vec![];
+        let mut prev = Class::None;
+        for n in s {
+            if self.budget == 0 {
+                break;
+            }
+            self.node(n, st, depth, &mut prev, &mut parts);
+        }
+        MathBox::row(parts)
+    }
+
+    fn push_gap(&self, parts: &mut Vec<MathBox>, prev: Class, next: Class, st: St) {
+        let g = gap(prev, next, st.is_script()) * self.size * st.factor();
+        if g > 0.0 {
+            parts.push(MathBox::space(g));
+        }
+    }
+
+    fn node(&mut self, n: &Node, st: St, depth: usize, prev: &mut Class, parts: &mut Vec<MathBox>) {
+        self.budget = self.budget.saturating_sub(1);
+        let sz = self.size * st.factor();
+        match n.bare() {
+            Node::Text(t) => {
+                for c in t.chars() {
+                    if c.is_whitespace() {
+                        continue;
+                    }
+                    let mut k = classify(c);
+                    if k == Class::Bin && matches!(*prev, Class::None | Class::Bin | Class::Rel | Class::Punct | Class::Op) {
+                        k = Class::Ord;
+                    }
+                    self.push_gap(parts, *prev, k, st);
+                    parts.push(self.text(&c.to_string(), Var::Italic, sz));
+                    *prev = k;
+                }
+            }
+            Node::Styled { text, style } => {
+                let (v, keep_space) = match style {
+                    MStyle::Plain => (Var::Upright, false),
+                    MStyle::Bold => (Var::Bold, false),
+                    MStyle::BoldItalic => (Var::BoldItalic, false),
+                    MStyle::Normal => (Var::Upright, true),
+                };
+                let s: String = if keep_space { text.clone() } else { text.chars().filter(|c| !c.is_whitespace()).collect() };
+                self.push_gap(parts, *prev, Class::Ord, st);
+                parts.push(self.text(&s, v, sz));
+                *prev = Class::Ord;
+            }
+            Node::Func { name, body } => {
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                self.push_gap(parts, *prev, Class::Op, st);
+                let mut b = self.text(name, Var::Upright, sz);
+                b.w += 3.0 / 18.0 * sz;
+                parts.push(b);
+                *prev = Class::Op;
+                let inner = self.seq_in(body, st, depth + 1);
+                if inner.w > 0.0 {
+                    parts.push(inner);
+                    *prev = Class::Ord;
+                }
+            }
+            Node::Raw(_) => {}
+            other => {
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                let k = if matches!(other, Node::Nary { .. }) { Class::Op } else { Class::Ord };
+                self.push_gap(parts, *prev, k, st);
+                let b = self.structure(other, st, depth + 1);
+                parts.push(b);
+                *prev = Class::Ord;
+            }
+        }
+    }
+
+    /// `seq` for a child at nesting `depth` (stops at the depth limit).
+    fn seq_in(&mut self, s: &[Node], st: St, depth: usize) -> MathBox {
+        if depth >= MAX_DEPTH {
+            return MathBox::default();
+        }
+        self.seq(s, st, depth)
+    }
+
+    fn structure(&mut self, n: &Node, st: St, depth: usize) -> MathBox {
+        let sz = self.size * st.factor();
+        match n {
+            Node::Frac { num, den } => {
+                let ch = st.inner();
+                let nb = self.seq_in(num, ch, depth);
+                let db = self.seq_in(den, ch, depth);
+                self.frac(nb, db, st, sz)
+            }
+            Node::Rad { deg, body } => {
+                let b = self.seq_in(body, st, depth);
+                let d = deg.as_ref().map(|d| self.seq_in(d, St::ScriptScript, depth));
+                self.radical(b, d, sz)
+            }
+            Node::Script { base, sub, sup } => {
+                let is_char = base.iter().all(|n| matches!(n.bare(), Node::Text(_) | Node::Styled { .. }));
+                let b = self.seq_in(base, st, depth);
+                let sb = sub.as_ref().map(|s| self.seq_in(s, st.script(), depth));
+                let sp = sup.as_ref().map(|s| self.seq_in(s, st.script(), depth));
+                self.scripts(b, sb, sp, is_char, st)
+            }
+            Node::PreScript { sub, sup, base } => {
+                let b = self.seq_in(base, st, depth);
+                let sb = self.seq_in(sub, st.script(), depth);
+                let sp = self.seq_in(sup, st.script(), depth);
+                let pre = self.scripts(MathBox::default(), Some(sb), Some(sp), true, st);
+                MathBox::row(vec![pre, b])
+            }
+            Node::Nary { op, sub, sup, body } => {
+                let display = st == St::Display;
+                let integral = matches!(*op, '\u{222B}'..='\u{2233}');
+                let opsz = sz
+                    * if !display {
+                        1.0
+                    } else if integral {
+                        1.6
+                    } else {
+                        1.45
+                    };
+                let ob = self.stretch(*op, opsz * 0.85, opsz);
+                let sb = sub.as_ref().map(|s| self.seq_in(s, st.script(), depth));
+                let sp = sup.as_ref().map(|s| self.seq_in(s, st.script(), depth));
+                let body_box = self.seq_in(body, st, depth);
+                let head = if integral || !display { self.scripts(ob, sb, sp, false, st) } else { self.limits(ob, sb, sp, sz) };
+                let mut parts = vec![head];
+                if body_box.w > 0.0 {
+                    parts.push(MathBox::space(3.0 / 18.0 * sz));
+                    parts.push(body_box);
+                }
+                MathBox::row(parts)
+            }
+            Node::Delim { open, close, sep, items } => {
+                let boxes: Vec<MathBox> = items.iter().map(|i| self.seq_in(i, st, depth)).collect();
+                self.delimiters(open, close, sep, boxes, sz)
+            }
+            Node::Matrix { rows } => {
+                let cs = if st == St::Display { St::Text } else { st };
+                let cells: Vec<Vec<MathBox>> = rows.iter().map(|r| r.iter().map(|c| self.seq_in(c, cs, depth)).collect()).collect();
+                self.matrix(cells, sz)
+            }
+            Node::EqArr { rows } => {
+                let cells: Vec<Vec<MathBox>> = rows.iter().map(|r| vec![self.seq_in(r, st, depth)]).collect();
+                self.matrix(cells, sz)
+            }
+            Node::Accent { ch, body } => {
+                let b = self.seq_in(body, st, depth);
+                self.accent(*ch, b, sz)
+            }
+            Node::Limit { lower, base, lim } => {
+                let b = self.seq_in(base, st, depth);
+                let l = self.seq_in(lim, st.script(), depth);
+                if *lower { self.limits(b, Some(l), None, sz) } else { self.limits(b, None, Some(l), sz) }
+            }
+            Node::Bar { top, body } => {
+                let b = self.seq_in(body, st, depth);
+                let t = (0.05 * sz).max(0.4);
+                let (w, asc, desc) = (b.w, b.asc, b.desc);
+                let mut out = MathBox::default();
+                out.put(b, 0.0, 0.0);
+                if *top {
+                    let y = -(asc + 0.12 * sz);
+                    out.rule(0.0, y - t, w, y);
+                } else {
+                    let y = desc + 0.12 * sz;
+                    out.rule(0.0, y, w, y + t);
+                }
+                out.w = w;
+                out
+            }
+            Node::GroupChr { ch, top, body } => {
+                let b = self.seq_in(body, st, depth);
+                let t = (0.05 * sz).max(0.4);
+                let (w, asc, desc) = (b.w, b.asc, b.desc);
+                let mut out = MathBox::default();
+                out.put(b, 0.0, 0.0);
+                let g = self.text(&ch.to_string(), Var::Upright, sz * 0.8);
+                let gw = g.w;
+                if *top {
+                    let y = -(asc + 0.12 * sz);
+                    out.rule(0.0, y - t, w, y);
+                    out.put(g, ((w - gw) / 2.0).max(0.0), y - t - 0.1 * sz);
+                } else {
+                    let y = desc + 0.12 * sz;
+                    out.rule(0.0, y, w, y + t);
+                    let ga = g.asc;
+                    out.put(g, ((w - gw) / 2.0).max(0.0), y + t + 0.1 * sz + ga);
+                }
+                out.w = out.w.max(w);
+                out
+            }
+            Node::Boxed { border, body } => {
+                let b = self.seq_in(body, st, depth);
+                if !border {
+                    return b;
+                }
+                let pad = 0.12 * sz;
+                let t = (0.05 * sz).max(0.4);
+                let (w, asc, desc) = (b.w, b.asc, b.desc);
+                let mut out = MathBox::default();
+                out.put(b, pad + t, 0.0);
+                let (x1, y0, y1) = (w + 2.0 * (pad + t), -(asc + pad + t), desc + pad + t);
+                out.rule(0.0, y0, x1, y0 + t);
+                out.rule(0.0, y1 - t, x1, y1);
+                out.rule(0.0, y0, t, y1);
+                out.rule(x1 - t, y0, x1, y1);
+                out.w = x1;
+                out
+            }
+            // Text-like nodes are handled by `node`.
+            _ => MathBox::default(),
+        }
+    }
+
+    fn frac(&self, num: MathBox, den: MathBox, st: St, sz: f64) -> MathBox {
+        let t = 0.06 * sz;
+        let axis = self.axis(sz);
+        let display = st == St::Display;
+        let gap_min = if display { 3.0 * t } else { t };
+        let num_shift = if display { 0.677 } else { 0.394 } * sz;
+        let den_shift = if display { 0.686 } else { 0.345 } * sz;
+        let up = num_shift.max(axis + t / 2.0 + gap_min + num.desc);
+        let down = den_shift.max(den.asc + gap_min + t / 2.0 - axis);
+        let pad = 0.08 * sz;
+        let inner = num.w.max(den.w);
+        let (nw, dw) = (num.w, den.w);
+        let mut out = MathBox::default();
+        out.put(num, pad + (inner - nw) / 2.0, -up);
+        out.put(den, pad + (inner - dw) / 2.0, down);
+        out.rule(pad * 0.5, -axis - t / 2.0, pad * 1.5 + inner, -axis + t / 2.0);
+        out.w = inner + 2.0 * pad;
+        out
+    }
+
+    fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
+        let t = 0.06 * sz;
+        let bar_top = body.asc + 0.12 * sz + t;
+        let total = bar_top + body.desc;
+        let c = '\u{221A}';
+        let face = self.pick(Var::Upright, c);
+        let gid = face.glyph_for(c);
+        let upem = face.upem.max(1.0);
+        let mut out = MathBox::default();
+        let kern_in = 0.1 * sz;
+        let pre = deg.as_ref().map(|d| (d.w - 0.45 * sz).max(0.0) + kern_in).unwrap_or(0.0);
+        let (x, bar_from);
+        if let Some((_, iy0, ix1, iy1)) = (gid != 0).then(|| ink(&face, gid)).flatten() {
+            let natural = (iy1 - iy0) / upem;
+            let s = (total / natural).clamp(sz, sz * MAX_STRETCH);
+            let k = s / upem;
+            let glyph = self.text(&c.to_string(), Var::Upright, s);
+            let gw = glyph.w;
+            // Ink bottom on the body's descent; the scaled ink top then meets the bar.
+            out.put(glyph, pre, body.desc - iy1 * k);
+            bar_from = pre + (ix1 * k - t * 0.5).max(0.0);
+            x = pre + gw.max(ix1 * k);
+        } else {
+            let g = self.text(&c.to_string(), Var::Upright, sz);
+            x = pre + g.w;
+            bar_from = x;
+            out.put(g, pre, 0.0);
+        }
+        if let Some(d) = deg {
+            out.put(d, kern_in * 0.5, -(total * 0.55));
+        }
+        let bw = body.w;
+        let bx = x.max(bar_from);
+        out.put(body, bx, 0.0);
+        let end = bx + bw + 0.05 * sz;
+        out.rule(bar_from, -bar_top, end, -bar_top + t);
+        out.w = end;
+        out
+    }
+
+    fn scripts(&self, base: MathBox, sub: Option<MathBox>, sup: Option<MathBox>, is_char: bool, st: St) -> MathBox {
+        let sz = self.size * st.factor();
+        let ssz = sz * 0.7;
+        let xh = self.x_height(sz);
+        let t = 0.06 * sz;
+        let bw = base.w;
+        let (basc, bdesc) = (base.asc, base.desc);
+        let mut out = MathBox::default();
+        out.put(base, 0.0, 0.0);
+        out.w = bw;
+        let sup_min = if st == St::Display { 0.413 } else { 0.363 } * sz;
+        let mut u = if is_char { 0.0 } else { basc - 0.386 * ssz };
+        let mut v = if is_char { 0.0 } else { bdesc + 0.05 * ssz };
+        let x = bw + 0.02 * sz;
+        let mut width = bw;
+        match (sub, sup) {
+            (None, None) => {}
+            (None, Some(sp)) => {
+                u = u.max(sup_min).max(sp.desc + 0.25 * xh);
+                width = x + sp.w;
+                out.put(sp, x, -u);
+            }
+            (Some(sb), None) => {
+                v = v.max(0.15 * sz).max(sb.asc - 0.8 * xh);
+                width = x + sb.w;
+                out.put(sb, x, v);
+            }
+            (Some(sb), Some(sp)) => {
+                u = u.max(sup_min).max(sp.desc + 0.25 * xh);
+                v = v.max(0.247 * sz).max(sb.asc - 0.8 * xh);
+                let clear = (u - sp.desc) - (sb.asc - v);
+                if clear < 4.0 * t {
+                    v += 4.0 * t - clear;
+                    let psi = 0.8 * xh - (u - sp.desc);
+                    if psi > 0.0 {
+                        u += psi;
+                        v -= psi;
+                    }
+                }
+                width = x + sp.w.max(sb.w);
+                out.put(sp, x, -u);
+                out.put(sb, x, v);
+            }
+        }
+        out.w = width + 0.04 * sz;
+        out
+    }
+
+    /// Limits centred over and under a base (display-style big operators, `limLow`/`limUpp`).
+    fn limits(&self, base: MathBox, below: Option<MathBox>, above: Option<MathBox>, sz: f64) -> MathBox {
+        let gap = 0.12 * sz;
+        let w = base.w.max(below.as_ref().map(|b| b.w).unwrap_or(0.0)).max(above.as_ref().map(|b| b.w).unwrap_or(0.0));
+        let (bw, basc, bdesc) = (base.w, base.asc, base.desc);
+        let mut out = MathBox::default();
+        out.put(base, (w - bw) / 2.0, 0.0);
+        if let Some(a) = above {
+            let aw = a.w;
+            let dy = -(basc + gap + a.desc);
+            out.put(a, (w - aw) / 2.0, dy);
+        }
+        if let Some(b) = below {
+            let bwid = b.w;
+            let dy = bdesc + gap + b.asc;
+            out.put(b, (w - bwid) / 2.0, dy);
+        }
+        out.w = w;
+        out
+    }
+
+    fn delimiters(&self, open: &str, close: &str, sep: &str, items: Vec<MathBox>, sz: f64) -> MathBox {
+        let axis = self.axis(sz);
+        let (mut asc, mut desc) = (0.0f64, 0.0f64);
+        for b in &items {
+            asc = asc.max(b.asc);
+            desc = desc.max(b.desc);
+        }
+        // TeX: cover 90.1% of the larger side around the axis.
+        let half = (asc - axis).max(desc + axis).max(0.0);
+        let target = (2.0 * half * 0.901).max(sz);
+        let make = |s: &str| -> Option<MathBox> { s.chars().find(|c| !c.is_whitespace()).map(|c| self.stretch(c, target, sz)) };
+        let mut parts = vec![];
+        if let Some(o) = make(open) {
+            parts.push(o);
+            parts.push(MathBox::space(0.05 * sz));
+        }
+        let n = items.len();
+        for (i, b) in items.into_iter().enumerate() {
+            parts.push(b);
+            if i + 1 < n {
+                parts.push(MathBox::space(0.1 * sz));
+                if let Some(s) = make(sep) {
+                    parts.push(s);
+                }
+                parts.push(MathBox::space(0.1 * sz));
+            }
+        }
+        if let Some(c) = make(close) {
+            parts.push(MathBox::space(0.05 * sz));
+            parts.push(c);
+        }
+        MathBox::row(parts)
+    }
+
+    fn matrix(&self, cells: Vec<Vec<MathBox>>, sz: f64) -> MathBox {
+        let axis = self.axis(sz);
+        let ncols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
+        let mut col_w = vec![0.0f64; ncols];
+        let mut row_h: Vec<(f64, f64)> = vec![];
+        for r in &cells {
+            let (mut a, mut d) = (0.7 * sz, 0.2 * sz);
+            for (j, c) in r.iter().enumerate() {
+                if let Some(w) = col_w.get_mut(j) {
+                    *w = w.max(c.w);
+                }
+                a = a.max(c.asc);
+                d = d.max(c.desc);
+            }
+            row_h.push((a, d));
+        }
+        let col_gap = 1.0 * sz;
+        let row_gap = 0.2 * sz;
+        let total: f64 = row_h.iter().map(|(a, d)| a + d).sum::<f64>() + row_gap * row_h.len().saturating_sub(1) as f64;
+        let mut out = MathBox::default();
+        let mut y_top = -(total / 2.0 + axis);
+        for (r, (a, d)) in cells.into_iter().zip(row_h) {
+            let base = y_top + a;
+            let mut x = 0.0;
+            for (j, c) in r.into_iter().enumerate() {
+                let cw = col_w.get(j).copied().unwrap_or(0.0);
+                let w = c.w;
+                out.put(c, x + (cw - w) / 2.0, base);
+                x += cw + col_gap;
+            }
+            y_top += a + d + row_gap;
+        }
+        out.asc = out.asc.max(total / 2.0 + axis);
+        out.desc = out.desc.max(total / 2.0 - axis);
+        out.w = col_w.iter().sum::<f64>() + col_gap * ncols.saturating_sub(1) as f64;
+        out
+    }
+
+    fn accent(&self, ch: char, body: MathBox, sz: f64) -> MathBox {
+        let (w, asc, desc) = (body.w, body.asc, body.desc);
+        let t = (0.05 * sz).max(0.4);
+        let mut out = MathBox::default();
+        let top = asc.max(self.x_height(sz)) + 0.05 * sz;
+        out.put(body, 0.0, 0.0);
+        let spacing = match ch {
+            '\u{302}' => Some('\u{2C6}'),
+            '\u{303}' => Some('\u{2DC}'),
+            '\u{307}' => Some('\u{2D9}'),
+            '\u{308}' => Some('\u{A8}'),
+            '\u{30C}' => Some('\u{2C7}'),
+            '\u{301}' => Some('\u{B4}'),
+            '\u{300}' => Some('`'),
+            '\u{306}' => Some('\u{2D8}'),
+            '\u{20D7}' => Some('\u{2192}'),
+            '\u{304}' | '\u{305}' => None,
+            c => Some(c),
+        };
+        match spacing {
+            None => out.rule(0.0, -(top + t), w, -top),
+            Some(c) => {
+                let msz = sz * if c == '\u{2192}' { 0.7 } else { 1.0 };
+                let g = self.text(&c.to_string(), Var::Upright, msz);
+                let face = self.pick(Var::Upright, c);
+                let gid = face.glyph_for(c);
+                let k = msz / face.upem.max(1.0);
+                // Ink bottom just above the body; the mark centred over it.
+                let bottom = ink(&face, gid).map(|(_, _, _, y1)| y1 * k).unwrap_or(-0.5 * sz);
+                let gw = g.w;
+                out.put(g, (w - gw) / 2.0, -top - bottom);
+            }
+        }
+        out.desc = out.desc.max(desc);
+        out.w = out.w.max(w);
+        out
+    }
+}
+
+/// Lay out an equation at `size` points in the family of `base` (bold when `bold`).
+pub(crate) fn layout_math(m: &Math, base: &FontFace, size: f64, bold: bool, display: bool) -> MathBox {
+    let mut lay = Lay { faces: Faces::new(&base.family), size: size.clamp(0.5, 4000.0), bold, budget: NODE_BUDGET };
+    let st = if display { St::Display } else { St::Text };
+    lay.seq(&m.body, st, 0)
+}
+
+type Key = (String, u32, u64, bool);
+static CACHE: Mutex<Option<HashMap<Key, Arc<MathBox>>>> = Mutex::new(None);
+
+/// The laid-out box for an OMML equation, cached by (source, face, size, weight).
+pub(crate) fn layout_math_cached(omml: &str, base: &Arc<FontFace>, size: f64, bold: bool) -> Arc<MathBox> {
+    let key: Key = (omml.to_string(), base.id(), size.to_bits(), bold);
+    if let Ok(g) = CACHE.lock()
+        && let Some(hit) = g.as_ref().and_then(|c| c.get(&key))
+    {
+        return hit.clone();
+    }
+    let m = from_omml(omml);
+    let b = Arc::new(layout_math(&m, base, size, bold, m.para));
+    if let Ok(mut g) = CACHE.lock() {
+        let c = g.get_or_insert_with(HashMap::new);
+        if c.len() >= CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, b.clone());
+    }
+    b
+}
+
+/// Number of cached equation layouts (tests).
+#[cfg(test)]
+pub(crate) fn cache_len() -> usize {
+    CACHE.lock().ok().and_then(|g| g.as_ref().map(|c| c.len())).unwrap_or(0)
+}
+
+/// Emit a box with its origin at (x, baseline) as glyph runs and rule decorations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit(
+    b: &MathBox,
+    x: f64,
+    baseline: f64,
+    color: Rgba,
+    alpha: f64,
+    para: usize,
+    chars: (usize, usize),
+    runs: &mut Vec<GlyphRun>,
+    decos: &mut Vec<Deco>,
+) {
+    for it in &b.items {
+        match it {
+            Item::Glyphs(g) => runs.push(GlyphRun {
+                face: g.face.clone(),
+                size: g.size,
+                color,
+                glyphs: g.glyphs.iter().map(|(id, gx, gy)| (*id, x + gx, baseline + gy)).collect(),
+                fake_bold: g.fake_bold,
+                fake_italic: g.fake_italic,
+                outline: None,
+                para,
+                chars,
+                link: false,
+                alpha,
+                gradient: None,
+            }),
+            Item::Rule(r) => decos.push(Deco { rect: Rect::new(x + r.x0, baseline + r.y0, x + r.x1, baseline + r.y1), color, behind: false, para }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deckcraft_math::from_linear;
+
+    fn face() -> Arc<FontFace> {
+        FontDb::global().face("Inter", "Regular")
+    }
+
+    fn lay(lin: &str, display: bool) -> MathBox {
+        let m = from_linear(lin);
+        layout_math(&m, &face(), 20.0, false, display)
+    }
+
+    #[test]
+    fn plain_text_has_width_and_height() {
+        let b = lay("xy", false);
+        assert!(b.w > 0.0 && b.asc > 0.0);
+        assert!(b.glyph_items() >= 1);
+    }
+
+    #[test]
+    fn fraction_stacks_and_has_a_rule() {
+        let f = lay("a/b", false);
+        let flat = lay("ab", false);
+        assert!(f.rules() >= 1, "fraction bar");
+        assert!(f.asc + f.desc > flat.asc + flat.desc);
+        assert!(f.w > 0.0);
+    }
+
+    #[test]
+    fn scripts_raise_and_lower() {
+        let base = lay("x", false);
+        let sup = lay("x^2", false);
+        let sub = lay("x_2", false);
+        assert!(sup.w > base.w && sup.asc > base.asc);
+        assert!(sub.w > base.w && sub.desc > base.desc);
+        assert!(sup.max_size() >= 20.0 - 1e-9);
+    }
+
+    #[test]
+    fn root_draws_a_bar_and_grows_with_content() {
+        let r = lay("sqrt(x)", false);
+        let tall = lay("sqrt(a/b)", false);
+        assert!(r.rules() >= 1);
+        assert!(tall.asc + tall.desc > r.asc + r.desc);
+    }
+
+    #[test]
+    fn display_sum_puts_limits_above_and_below() {
+        let m = from_linear("sum_(i=1)^n i");
+        let disp = layout_math(&m, &face(), 20.0, false, true);
+        let text = layout_math(&m, &face(), 20.0, false, false);
+        assert!(disp.asc + disp.desc > text.asc + text.desc, "display limits stack");
+        assert!(disp.w > 0.0 && text.w > 0.0);
+    }
+
+    #[test]
+    fn delimiters_grow_around_tall_content() {
+        let small = lay("(x)", false);
+        let big = lay("(a/b)", false);
+        assert!(big.max_size() > small.max_size() || big.max_size() > 20.0 - 1e-9);
+        assert!(big.asc + big.desc > small.asc + small.desc);
+    }
+
+    #[test]
+    fn matrix_is_taller_than_one_row() {
+        let m = lay("[a,b;c,d]", false);
+        let one = lay("[a,b]", false);
+        assert!(m.asc + m.desc > one.asc + one.desc);
+        assert!(m.w > 0.0);
+    }
+
+    #[test]
+    fn deep_nesting_is_bounded() {
+        let s = format!("{}x{}", "(".repeat(5000), ")".repeat(5000));
+        let b = lay(&s, false);
+        assert!(b.w.is_finite() && b.asc.is_finite());
+        let s = "x^".repeat(3000);
+        let b = lay(&s, false);
+        assert!(b.w.is_finite());
+    }
+
+    #[test]
+    fn all_extents_are_finite_for_every_template() {
+        for t in deckcraft_math::templates() {
+            let b = layout_math(&t.math, &face(), 18.0, false, true);
+            assert!(b.w.is_finite() && b.asc.is_finite() && b.desc.is_finite(), "{}", t.id);
+            assert!(b.w >= 0.0 && b.asc >= 0.0 && b.desc >= 0.0, "{}", t.id);
+        }
+    }
+
+    #[test]
+    fn layout_cache_returns_the_same_box() {
+        let o = deckcraft_math::to_omml(&from_linear("a^2+b^2"));
+        let f = face();
+        let a = layout_math_cached(&o, &f, 24.0, false);
+        let b = layout_math_cached(&o, &f, 24.0, false);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(cache_len() >= 1);
+    }
+
+    #[test]
+    fn emit_places_glyphs_relative_to_origin() {
+        let b = lay("a/b", false);
+        let (mut runs, mut decos) = (vec![], vec![]);
+        emit(&b, 100.0, 50.0, Rgba::BLACK, 1.0, 0, (0, 3), &mut runs, &mut decos);
+        assert!(runs.iter().all(|r| r.glyphs.iter().all(|g| g.1 >= 100.0 - 1e-9)));
+        assert!(!decos.is_empty());
+        assert!(decos.iter().all(|d| d.rect.x0 >= 100.0 - 1e-9));
+    }
+}

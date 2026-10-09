@@ -1118,7 +1118,9 @@ dependencies = [
  "deckcraft-color",
  "deckcraft-fonts",
  "deckcraft-geom",
+ "deckcraft-math",
  "deckcraft-model",
+ "kurbo",
  "unicode-linebreak",
  "unicode-segmentation",
 ]

@@ -17,6 +17,8 @@ use deckcraft_model::resolve::{self, Ctx};
 use deckcraft_model::text::{Align, Anchor, AutoFit, BodyProps, Bullet, Caps, ParaProps, RunKind, RunProps, Spacing, Strike, TextBody, TextDir};
 use deckcraft_model::{Fill, Shape};
 
+mod math;
+
 /// A run of glyphs in one face, size and colour.
 #[derive(Clone)]
 pub struct GlyphRun {
@@ -142,10 +144,15 @@ struct Cell {
     glyphs: Vec<(u32, f64, f64)>,
     adv: f64,
     face: usize,
+    /// First cell of an equation: index into `ParaShaped::atoms`. The equation's other cells have
+    /// no width, so character counts and caret offsets match the run's text.
+    atom: Option<usize>,
 }
 
 struct ParaShaped {
     cells: Vec<Cell>,
+    /// Laid-out equations referenced by `Cell::atom`.
+    atoms: Vec<Arc<math::MathBox>>,
     styles: Vec<Style>,
     faces: Vec<Arc<FontFace>>,
     props: ParaProps,
@@ -292,6 +299,7 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
         let face = db.face("Inter", "Regular");
         return ParaShaped {
             cells: vec![],
+            atoms: vec![],
             styles: vec![],
             faces: vec![],
             props: ParaProps::default(),
@@ -305,6 +313,7 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
     let mut styles: Vec<Style> = vec![];
     let mut faces: Vec<Arc<FontFace>> = vec![];
     let mut cells: Vec<Cell> = vec![];
+    let mut atoms: Vec<Arc<math::MathBox>> = vec![];
     let face_index = |faces: &mut Vec<Arc<FontFace>>, f: &Arc<FontFace>| -> usize {
         if let Some(i) = faces.iter().position(|x| Arc::ptr_eq(x, f)) {
             return i;
@@ -315,11 +324,35 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
     for run in &para.runs {
         let rp = resolve::run(ctx, shape, para, &run.props);
         let st = make_style(ctx, &rp, scale, opts.prompt_color);
+        if let RunKind::Math { omml } = &run.kind {
+            // An equation is one inline atom over the run's characters: the first carries the
+            // width, the rest none, and a no-break mark keeps wrapping from splitting it.
+            let st = make_style(ctx, &rp, scale, opts.prompt_color);
+            let n = run.char_len().max(1);
+            let bold = rp.bold.unwrap_or(false);
+            let mbox = math::layout_math_cached(omml, &st.face, st.size, bold);
+            let si = styles.len();
+            let fi = face_index(&mut faces, &st.face);
+            styles.push(st);
+            atoms.push(mbox.clone());
+            for k in 0..n {
+                let first = k == 0;
+                cells.push(Cell {
+                    ch: if first { '\u{FFFC}' } else { '\u{2060}' },
+                    style: si,
+                    glyphs: vec![],
+                    adv: if first { mbox.w } else { 0.0 },
+                    face: fi,
+                    atom: first.then(|| atoms.len() - 1),
+                });
+            }
+            continue;
+        }
         let text: String = match &run.kind {
             RunKind::Text => run.text.clone(),
             RunKind::Break => "\u{b}".into(),
             RunKind::Field { field } => opts.fields.field(field).unwrap_or_else(|| run.text.clone()),
-            RunKind::Math { .. } => run.text.clone(),
+            RunKind::Math { .. } => String::new(),
         };
         let si = styles.len();
         // Caps mapping and small-caps sizing.
@@ -367,7 +400,7 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
             }
             let start_cell = cells.len();
             for ch in seg.chars() {
-                cells.push(Cell { ch, style: si, glyphs: vec![], adv: 0.0, face: fi });
+                cells.push(Cell { ch, style: si, glyphs: vec![], adv: 0.0, face: fi, atom: None });
             }
             for g in shaped {
                 let ci = byte_to_char.get(g.cluster).copied().unwrap_or(0);
@@ -434,7 +467,7 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
             _ => None,
         }
     };
-    ParaShaped { cells, styles, faces, props, lead_size, lead_face, bullet, level: para.level }
+    ParaShaped { cells, atoms, styles, faces, props, lead_size, lead_face, bullet, level: para.level }
 }
 
 fn map_symbol_bullet(c: &str, font: Option<&str>) -> String {
@@ -706,6 +739,10 @@ fn layout_scaled(ctx: &Ctx, shape: &Shape, body: &TextBody, bp: &BodyProps, opts
                     desc = desc.max(d);
                     size = size.max(sz);
                 }
+                if let Some(m) = c.atom.and_then(|a| p.atoms.get(a)) {
+                    asc = asc.max(m.asc + 1.0);
+                    desc = desc.max(m.desc + 1.0);
+                }
             }
             if size == 0.0 {
                 let (a, d) = line_metrics(&p.lead_face, p.lead_size);
@@ -867,6 +904,19 @@ fn layout_scaled(ctx: &Ctx, shape: &Shape, body: &TextBody, bp: &BodyProps, opts
             let Some(st) = p.styles.get(cell.style) else { continue };
             let _ = x;
             let x = line.caret_x.get(ci.saturating_sub(line.start)).copied().unwrap_or(0.0);
+            if let Some(m) = cell.atom.and_then(|a| p.atoms.get(a)) {
+                // An equation: flush the pending glyph run, draw the atom on the baseline.
+                if let Some(r) = cur.take() {
+                    out.runs.push(r);
+                }
+                cur_key = (usize::MAX, usize::MAX);
+                let n = p.cells.iter().skip(*ci + 1).take_while(|c| c.atom.is_none() && c.ch == '\u{2060}').count() + 1;
+                math::emit(m, x, line.baseline - st.baseline * st.size, st.color, st.alpha, line.para, (*ci, ci + n), &mut out.runs, &mut out.decos);
+                if let Some(hl) = st.highlight {
+                    out.decos.push(Deco { rect: Rect::new(x, line.top, x + m.w, line.bottom), color: hl, behind: true, para: line.para });
+                }
+                continue;
+            }
             let base_y = line.baseline - st.baseline * st.size;
             let size = if st.baseline != 0.0 { st.size * 0.66 } else { st.size };
             let size = if st.caps == Caps::Small && cell.ch.is_lowercase() { size * 0.8 } else { size };
