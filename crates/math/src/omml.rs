@@ -287,7 +287,10 @@ fn convert_el(e: &XEl, out: &mut Seq) {
             };
             let sub = hidable_seq(e, "naryPr", "subHide", "sub");
             let sup = hidable_seq(e, "naryPr", "supHide", "sup");
-            let mut hide = vec!["chr"];
+            let mut hide = vec![];
+            if val_of(e, "naryPr", "chr").is_none_or(|v| v.chars().count() <= 1) {
+                hide.push("chr");
+            }
             if sub.is_none() {
                 hide.push("subHide");
             }
@@ -347,8 +350,12 @@ fn convert_el(e: &XEl, out: &mut Seq) {
             out.push(keep(Node::Func { name: n, body: seq_of(e, "e") }, x));
         }
         "acc" => {
-            let ch = val_of(e, "accPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{0302}');
-            out.push(keep(Node::Accent { ch, body: seq_of(e, "e") }, ex(e, &["chr"], &["e"])));
+            // An empty or multi-character `m:chr` cannot be a single `char`; its XML is kept verbatim.
+            let v = val_of(e, "accPr", "chr");
+            let single = v.as_deref().is_some_and(|s| s.chars().count() == 1);
+            let ch = v.and_then(|s| s.chars().next()).unwrap_or('\u{0302}');
+            let modeled: &[&str] = if single || val_of(e, "accPr", "chr").is_none() { &["chr"] } else { &[] };
+            out.push(keep(Node::Accent { ch, body: seq_of(e, "e") }, ex(e, modeled, &["e"])));
         }
         "limLow" | "limUpp" => {
             out.push(keep(Node::Limit { lower: e.local() == "limLow", base: seq_of(e, "e"), lim: seq_of(e, "lim") }, ex(e, &[], &["e", "lim"])))

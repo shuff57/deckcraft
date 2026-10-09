@@ -1114,3 +1114,24 @@ fn omath_attributes_survive_on_first_and_later_equations() {
     ));
     assert!(out.contains("x:a=\"1\"") && out.contains("x:b=\"2\""), "{out}");
 }
+
+#[test]
+fn empty_accent_and_multichar_nary_chr_survive_first_edit() {
+    let out = assert_stable(&format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:acc><m:accPr><m:chr m:val=""/></m:accPr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:acc><m:nary><m:naryPr><m:chr m:val="ab"/></m:naryPr><m:sub/><m:sup/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"#
+    ));
+    assert!(out.contains(r#"m:val="""#) && !out.contains('\u{0302}'), "{out}");
+    assert!(out.contains(r#"m:val="ab""#), "{out}");
+}
+
+#[test]
+fn inherited_namespace_copies_are_charged_per_element() {
+    let uri = "u".repeat(8000);
+    let mut src = format!(r#"<m:oMath xmlns:m="{NS}" xmlns:q="{uri}">"#);
+    for _ in 0..20_000 {
+        src.push_str("<q:x/>");
+    }
+    src.push_str("</m:oMath>");
+    let out = to_omml(&from_omml(&src));
+    assert!(out.len() < 40 * 1024 * 1024, "{}", out.len());
+}

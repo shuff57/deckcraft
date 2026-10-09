@@ -247,12 +247,12 @@ const MAX_UNBOUND: usize = 64;
 const MAX_ATTRS: usize = 256;
 /// Bytes of inherited declarations copied onto one element, and onto all elements of a document.
 const MAX_INHERIT_ELEM: usize = 8 * 1024;
-const MAX_INHERIT_DOC: usize = 256 * 1024;
+const MAX_INHERIT_DOC: usize = 16 * 1024 * 1024;
 
 type Scope = HashMap<String, Vec<String>>;
 
-/// Identical inherited-declaration sets are shared; the document budget is charged once per
-/// distinct set, so large equations of ordinary runs cost almost nothing.
+/// Identical inherited-declaration sets are shared in memory; the document budget is still
+/// charged for every copy that will be emitted.
 type Interner = HashMap<Vec<(String, String)>, Arc<Vec<(String, String)>>>;
 
 struct Budget {
@@ -355,15 +355,19 @@ fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Op
         }
     }
     if !mine.is_empty() {
-        if let Some(shared) = budget.sets.get(&mine) {
-            el.inherited_ns = Arc::clone(shared);
-        } else if used > budget.left {
+        // Charged per emitted copy: every element re-serialises its own inherited set, so the
+        // document budget bounds the total bytes written, not the distinct sets stored.
+        if used > budget.left {
             el.ns_lost = true;
         } else {
             budget.left -= used;
-            let shared = Arc::new(mine.clone());
-            budget.sets.insert(mine, Arc::clone(&shared));
-            el.inherited_ns = shared;
+            if let Some(shared) = budget.sets.get(&mine) {
+                el.inherited_ns = Arc::clone(shared);
+            } else {
+                let shared = Arc::new(mine.clone());
+                budget.sets.insert(mine, Arc::clone(&shared));
+                el.inherited_ns = shared;
+            }
         }
     }
     if let Some(p) = parent {
