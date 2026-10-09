@@ -18,6 +18,7 @@ use deckcraft_model::text::{Align, Anchor, AutoFit, BodyProps, Bullet, Caps, Par
 use deckcraft_model::{Fill, Shape};
 
 mod math;
+pub use math::{EqLayout, SeqGeo, layout_equation};
 
 /// A run of glyphs in one face, size and colour.
 #[derive(Clone)]

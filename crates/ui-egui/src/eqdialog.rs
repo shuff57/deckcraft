@@ -1,29 +1,45 @@
-//! The Equation dialog: a template palette (Structures, Greek, Operators), a live preview drawn
-//! by the real text layout, one field per fill-in slot (Tab / Shift-Tab move between them) and a
-//! linear-text field for typing an equation quickly. Insert and Update go through the
+//! The Equation dialog: type the formatted equation straight into the rendered canvas.
+//!
+//! The canvas shows the equation as it will be inserted (laid out by the real text layout) with a
+//! blinking caret inside it. Typing `x`, `^`, `2` raises the 2 at once and leaves the caret in the
+//! exponent; `/` makes a fraction, `sqrt` a root, Greek names become symbols, the arrow keys walk
+//! the tree and a click places the caret. The editing itself lives in `deckcraft_math::Editor`
+//! (pure, tested); this file draws it and turns egui input into editor calls. A template palette
+//! and a linear-text field are secondary ways in. Insert and Update go through the
 //! `insert.equation` / `equation.update` commands; re-editing loads `equation.get`.
 
+use std::sync::Arc;
+
+use deckcraft_color::Rgba;
 use deckcraft_engine::Session;
-use deckcraft_math::{Math, from_linear, from_omml, templates, to_linear, to_omml};
-use egui::{Color32, Key, Modifiers, TextureHandle, TextureOptions, Ui, vec2};
+use deckcraft_math::{Caret, Editor, Key as MKey, Math, from_linear, from_omml, templates, to_linear, to_omml};
+use egui::{Color32, Key, Modifiers, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, buttons};
-use crate::eqedit::{self, GREEK_LOWER, GREEK_UPPER, OPERATORS};
 use crate::theme::{self, Tokens};
 use crate::{SlideApp, textures};
 
-/// Widest preview, in points.
-const PREVIEW_W: f32 = 540.0;
-/// Tallest preview, in points.
-const PREVIEW_H: f32 = 110.0;
-/// Height of the slot list: exactly this many rows, so no row is ever cut in half.
-const SLOT_ROWS: usize = 4;
-const SLOT_ROW_H: f32 = 26.0;
-/// Render scale of the preview (pixels per point).
-const PREVIEW_SCALE: f64 = 2.0;
-/// Most slot fields shown (a huge pasted matrix stays usable through the linear field).
-const MAX_SLOT_FIELDS: usize = 64;
+/// Size of the canvas, in points.
+const CANVAS_W: f32 = 540.0;
+const CANVAS_H: f32 = 150.0;
+/// Font size of the equation on the canvas, points.
+const EQ_PT: f64 = 28.0;
+/// Space around the equation inside the canvas layout, points.
+const EQ_PAD: f64 = 8.0;
+/// Family the canvas uses (the default theme font).
+const EQ_FAMILY: &str = "Inter";
+/// Render scale of the canvas texture (pixels per point).
+const CANVAS_SCALE: f64 = 2.0;
+/// Largest side of the canvas texture, pixels (egui's guaranteed minimum is 2048).
+const MAX_TEXTURE: f64 = 2000.0;
+/// Seconds per half blink of the caret.
+const BLINK: f64 = 0.5;
+
+/// Palette symbols: Greek letters and operators.
+pub const GREEK_LOWER: &str = "αβγδεζηθικλμνξοπρστυφχψω";
+pub const GREEK_UPPER: &str = "ΓΔΘΛΞΠΣΦΨΩ";
+pub const OPERATORS: &str = "±∓×÷·∘∗≠≈≡≅∼∝≤≥≪≫≺≻∞∂∇∅∈∉⊂⊃⊆⊇∪∩∧∨¬∀∃→←↔⇒⇔↦∴∵…⋯°′″";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -32,45 +48,58 @@ enum Tab {
     Operators,
 }
 
+/// The equation as drawn: the tree it was drawn from, its layout and the texture.
+struct Canvas {
+    shown: Math,
+    layout: deckcraft_text::EqLayout,
+    tex: TextureHandle,
+    px: [usize; 2],
+}
+
 /// Everything the open dialog keeps between frames.
 #[derive(Clone)]
 pub struct EqState {
-    math: Math,
+    ed: Editor,
     /// Text of the linear field.
     linear: String,
-    /// The slot that gets palette symbols and templates (the last one edited).
-    focus: Option<usize>,
-    /// Give this slot the keyboard focus on the next frame.
-    want_focus: Option<usize>,
-    in_linear: bool,
-    started: bool,
+    /// Frames left in which the canvas asks for the keyboard (the dialog's first frames are a
+    /// sizing pass that cannot take focus).
+    auto_focus: u8,
+    /// Give the canvas the keyboard on the next frame (after a palette click).
+    focus_canvas: bool,
     tab: Tab,
     /// Where an edited equation lives (`id`, `cell`, `paragraph`, `run`); `None` inserts a new one.
     target: Option<Value>,
     error: Option<String>,
-    /// The OMML the preview texture shows, and the texture (`None` texture: nothing to draw).
-    preview: Option<(String, Option<(TextureHandle, [usize; 2])>)>,
+    canvas: Option<Arc<Canvas>>,
+    /// Time of the last edit, so the caret stays solid while typing.
+    touched: f64,
+    /// True while the mouse button that started in the canvas is held.
+    dragging: bool,
+    /// Where the canvas was drawn last frame: top-left of the equation and points per layout point.
+    view: (egui::Pos2, f32),
 }
 
 impl std::fmt::Debug for EqState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EqState").field("linear", &self.linear).field("focus", &self.focus).finish_non_exhaustive()
+        f.debug_struct("EqState").field("linear", &self.linear).field("caret", self.ed.caret()).finish_non_exhaustive()
     }
 }
 
 impl EqState {
     fn blank() -> Self {
         EqState {
-            math: eqedit::blank(),
+            ed: Editor::new(Math::default()),
             linear: String::new(),
-            focus: None,
-            want_focus: None,
-            in_linear: false,
-            started: false,
+            auto_focus: 4,
+            focus_canvas: false,
             tab: Tab::Structures,
             target: None,
             error: None,
-            preview: None,
+            canvas: None,
+            touched: 0.0,
+            dragging: false,
+            view: (pos2(0.0, 0.0), 1.0),
         }
     }
 
@@ -90,8 +119,8 @@ impl EqState {
         match session.execute("equation.get", &loc) {
             Ok(v) => {
                 if let Some(o) = v.get("omml").and_then(Value::as_str) {
-                    st.math = from_omml(o);
-                    st.linear = to_linear(&st.math);
+                    st.ed = Editor::new(from_omml(o));
+                    st.linear = to_linear(st.ed.math());
                     // Update the very run that was read, even if the caret moves meanwhile.
                     let mut t = loc.clone();
                     for k in ["id", "cell", "paragraph", "run"] {
@@ -109,70 +138,164 @@ impl EqState {
 
     /// The text of the linear field changed: rebuild the tree from it.
     fn linear_edited(&mut self) {
-        let para = self.math.para;
-        self.math = from_linear(&self.linear);
-        self.math.para = para;
-        let n = eqedit::slots(&mut self.math).len();
-        self.focus = self.focus.filter(|f| *f < n);
+        let para = self.ed.math().para;
+        let mut m = from_linear(&self.linear);
+        m.para = para;
+        self.ed.set_math(m);
     }
 
-    /// A slot or template changed the tree: show it in the linear field.
+    /// The tree changed through the canvas or the palette: show it in the linear field.
     fn tree_edited(&mut self) {
-        self.linear = to_linear(&self.math);
-    }
-
-    fn is_blank(&self) -> bool {
-        to_linear(&self.math).trim().is_empty()
+        self.linear = to_linear(self.ed.math());
+        self.error = None;
     }
 }
 
-/// The preview: the equation as `insert.equation` would lay it out, rendered through the engine
-/// into a scratch presentation.
-fn render_preview(omml: &str) -> Option<deckcraft_render::Image> {
-    let mut s = Session::with_new();
-    let r = s.execute("insert.equation", &json!({"omml": omml, "rect": [0.0, 0.0, 400.0, 60.0]})).ok()?;
-    let id = deckcraft_model::ShapeId(u32::try_from(r.get("id")?.as_u64()?).ok()?);
-    let st = s.active()?;
-    deckcraft_render::render_shape(&st.doc, st.current_slide()?, id, PREVIEW_SCALE)
-}
-
-fn preview(ui: &mut Ui, st: &mut EqState) {
-    // Blanks inside structures show as empty boxes.
-    let active = if st.in_linear { None } else { st.focus };
-    let omml = to_omml(&eqedit::with_active(&st.math, active));
-    if st.preview.as_ref().is_none_or(|(o, _)| *o != omml) {
-        let tex = if st.is_blank() {
-            None
-        } else {
-            render_preview(&omml).map(|img| {
-                let ci = textures::to_color_image(&img, false);
-                let size = ci.size;
-                (ui.ctx().load_texture("equation-preview", ci, TextureOptions::LINEAR), size)
-            })
-        };
-        st.preview = Some((omml, tex));
+/// Egui input to editor calls. True when the tree or the caret changed.
+fn handle_input(ui: &Ui, st: &mut EqState) -> bool {
+    let events = ui.input(|i| i.events.clone());
+    if events.is_empty() {
+        return false;
     }
-    let t = Tokens::get(ui.ctx());
-    egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, t.border)).inner_margin(6.0).show(ui, |ui| {
-        // Fixed height: a justified layout would otherwise grow to the whole window.
-        ui.set_min_size(vec2(PREVIEW_W, PREVIEW_H));
-        ui.set_max_size(vec2(PREVIEW_W, PREVIEW_H));
-        match st.preview.as_ref().and_then(|(_, t)| t.as_ref()) {
-            Some((tex, px)) => {
-                let (w, h) = (px[0] as f32 / PREVIEW_SCALE as f32, px[1] as f32 / PREVIEW_SCALE as f32);
-                let k = (PREVIEW_W / w.max(1.0)).min(PREVIEW_H / h.max(1.0)).min(1.0);
-                let size = vec2(w * k, h * k);
-                ui.allocate_ui_with_layout(vec2(PREVIEW_W, PREVIEW_H), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                    ui.image((tex.id(), size))
-                });
+    let before = (st.ed.math().clone(), st.ed.caret().clone(), st.ed.selection());
+    for ev in &events {
+        match ev {
+            egui::Event::Text(t) => st.ed.type_str(t),
+            egui::Event::Paste(t) => st.ed.type_str(t),
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                let nav = match key {
+                    Key::ArrowLeft => Some(MKey::Left),
+                    Key::ArrowRight => Some(MKey::Right),
+                    Key::ArrowUp => Some(MKey::Up),
+                    Key::ArrowDown => Some(MKey::Down),
+                    Key::Home => Some(MKey::Home),
+                    Key::End => Some(MKey::End),
+                    Key::Backspace => Some(MKey::Backspace),
+                    Key::Delete => Some(MKey::Delete),
+                    _ => None,
+                };
+                if let Some(k) = nav {
+                    st.ed.key(k, modifiers.shift);
+                } else if *key == Key::A && modifiers.command {
+                    st.ed.select_all();
+                }
             }
-            None => {
-                ui.allocate_ui_with_layout(vec2(PREVIEW_W, PREVIEW_H), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-                    ui.label(egui::RichText::new("Choose a structure or type an equation").color(Color32::GRAY))
-                });
-            }
+            _ => {}
         }
-    });
+    }
+    let tree = before.0 != *st.ed.math();
+    if tree {
+        st.tree_edited();
+    }
+    tree || before.1 != *st.ed.caret() || before.2 != st.ed.selection()
+}
+
+/// Lay the current tree out and render it, unless the last canvas already shows it.
+fn refresh_canvas(ui: &Ui, st: &mut EqState) {
+    let shown = st.ed.display_math();
+    if st.canvas.as_ref().is_some_and(|c| c.shown == shown) {
+        return;
+    }
+    let layout = deckcraft_text::layout_equation(&shown, EQ_FAMILY, EQ_PT, true, Rgba::rgb(22, 22, 30), EQ_PAD);
+    // Never beyond the largest texture the GPU takes, however wide the equation grows.
+    let scale = (MAX_TEXTURE / layout.width.max(layout.height).max(1.0)).min(CANVAS_SCALE);
+    let img = deckcraft_render::render_eq(&layout, scale);
+    let ci = textures::to_color_image(&img, false);
+    let px = ci.size;
+    let tex = ui.ctx().load_texture("equation-canvas", ci, TextureOptions::LINEAR);
+    st.canvas = Some(Arc::new(Canvas { shown, layout, tex, px }));
+}
+
+fn canvas_id() -> egui::Id {
+    egui::Id::new("eq-canvas")
+}
+
+/// The editing canvas: the rendered equation, selection, caret, placeholders and mouse.
+fn canvas(ui: &mut Ui, st: &mut EqState) {
+    let t = Tokens::get(ui.ctx());
+    let id = canvas_id();
+    if st.auto_focus > 0 {
+        st.auto_focus -= 1;
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if std::mem::take(&mut st.focus_canvas) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    // Keys the editor uses must not move the focus away.
+    let filter = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+
+    let (rect, _) = ui.allocate_exact_size(vec2(CANVAS_W, CANVAS_H), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
+    let focused = resp.has_focus();
+    let now = ui.input(|i| i.time);
+
+    if focused && handle_input(ui, st) {
+        st.touched = now;
+    }
+    refresh_canvas(ui, st);
+    let Some(cv) = st.canvas.clone() else { return };
+
+    // Where the equation sits: centred, shrunk to fit.
+    let (w, h) = (cv.layout.width as f32, cv.layout.height as f32);
+    let k = (CANVAS_W / w.max(1.0)).min(CANVAS_H / h.max(1.0)).min(1.0);
+    let size = vec2(w * k, h * k);
+    let origin = pos2(rect.center().x - size.x / 2.0, rect.center().y - size.y / 2.0);
+    st.view = (origin, k);
+    let to_layout = |p: egui::Pos2| ((p.x - origin.x) / k.max(1e-3), (p.y - origin.y) / k.max(1e-3));
+
+    // Mouse: press places the caret, dragging inside one row selects.
+    let (pressed, down, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
+    if let Some(p) = pointer {
+        let (x, y) = to_layout(p);
+        if pressed && rect.contains(p) {
+            ui.memory_mut(|m| m.request_focus(id));
+            st.ed.set_caret(cv.layout.hit(f64::from(x), f64::from(y)));
+            st.dragging = true;
+            st.touched = now;
+        } else if st.dragging && down {
+            st.ed.drag_caret(cv.layout.hit(f64::from(x), f64::from(y)));
+        }
+    }
+    if !down {
+        st.dragging = false;
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::WHITE);
+    let to_screen = |r: deckcraft_geom::Rect| {
+        egui::Rect::from_min_max(
+            pos2(origin.x + r.x0 as f32 * k, origin.y + r.y0 as f32 * k),
+            pos2(origin.x + r.x1 as f32 * k, origin.y + r.y1 as f32 * k),
+        )
+    };
+    // Selection under the glyphs.
+    if let Some((a, b)) = st.ed.selection()
+        && let Some(r) = cv.layout.span_rect(&st.ed.caret().path, a, b)
+    {
+        painter.rect_filled(to_screen(r), 1.0, t.accent.gamma_multiply(0.28));
+    }
+    painter.image(cv.tex.id(), egui::Rect::from_min_size(origin, size), egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    if st.ed.is_blank() {
+        painter.text(
+            pos2(rect.min.x + 14.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Type here: x^2, a/b, sqrt, alpha",
+            theme::font(13.0),
+            Color32::from_gray(150),
+        );
+    }
+    // The caret: solid while editing, blinking when idle.
+    if focused {
+        let on = ((now - st.touched).max(0.0) / BLINK) as u64 % 2 == 0 || now - st.touched < BLINK;
+        if on && let Some(r) = cv.layout.caret_rect(st.ed.caret()) {
+            let r = to_screen(r);
+            painter.line_segment([pos2(r.min.x, r.min.y), pos2(r.min.x, r.max.y)], egui::Stroke::new(1.6, t.accent));
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    let stroke = if focused { egui::Stroke::new(2.0, t.accent) } else { egui::Stroke::new(1.0, t.border) };
+    painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
 }
 
 /// The short face of a structure's palette button.
@@ -211,7 +334,7 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
             }
         }
     });
-    let mut chosen_symbol: Option<String> = None;
+    let mut chosen_symbol: Option<char> = None;
     let mut chosen_template: Option<Math> = None;
     match st.tab {
         Tab::Structures => {
@@ -243,7 +366,7 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
                 ui.horizontal_wrapped(|ui| {
                     for c in chars.chars() {
                         if ui.add(egui::Button::new(egui::RichText::new(c.to_string()).size(16.0)).min_size(vec2(26.0, 26.0))).clicked() {
-                            chosen_symbol = Some(c.to_string());
+                            chosen_symbol = Some(c);
                         }
                     }
                 });
@@ -251,145 +374,51 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
         }
     }
     if let Some(tpl) = chosen_template {
-        let f = eqedit::insert_template(&mut st.math, st.focus, &tpl);
-        st.focus = Some(f);
-        st.want_focus = Some(f);
+        st.ed.insert_template(&tpl);
+        st.focus_canvas = true;
         st.tree_edited();
+        st.touched = ui.input(|i| i.time);
     }
     if let Some(sym) = chosen_symbol {
-        let f = eqedit::append(&mut st.math, st.focus, &sym);
-        st.focus = Some(f);
-        st.want_focus = Some(f);
+        st.ed.insert_symbol(sym);
+        st.focus_canvas = true;
         st.tree_edited();
-    }
-}
-
-/// Keep Tab for the dialog while a text field has the keyboard: egui would otherwise move
-/// focus to the next widget in drawing order.
-fn keep_tab(ui: &Ui, id: egui::Id) {
-    let f = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
-    ui.memory_mut(|m| m.set_focus_lock_filter(id, f));
-}
-
-fn slot_fields(ui: &mut Ui, st: &mut EqState) {
-    let all = eqedit::slots(&mut st.math);
-    // A blank equation has nothing to map yet; the linear field is where typing starts.
-    let t = Tokens::get(ui.ctx());
-    let list_h = SLOT_ROWS as f32 * SLOT_ROW_H;
-    if all.is_empty() || st.is_blank() && all.len() == 1 {
-        // Same height as the filled list, so the dialog never changes size.
-        ui.allocate_ui_with_layout(vec2(PREVIEW_W, list_h), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-            ui.label(egui::RichText::new("Fields of the equation appear here; Tab moves between them.").color(t.text_dim))
-        });
-        return;
-    }
-    let count = all.len().min(MAX_SLOT_FIELDS);
-    let mut edited: Vec<(usize, String)> = vec![];
-    let mut hop: Option<usize> = None;
-    egui::ScrollArea::vertical().id_salt("eq-slots").min_scrolled_height(list_h).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for (i, slot) in all.iter().enumerate().take(MAX_SLOT_FIELDS) {
-            let mut text = slot.text.clone();
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), SLOT_ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let hot = st.focus == Some(i);
-                let label = egui::RichText::new(&slot.label).color(if hot { t.accent } else { t.text_dim });
-                ui.add_sized(vec2(240.0, 20.0), egui::Label::new(label).truncate()).on_hover_text(&slot.label);
-                let id = egui::Id::new(("eq-slot", i));
-                // Right at the end of a field (Left at the start) steps out into the next
-                // (previous) slot, so a structure is left without reaching for Tab.
-                if st.focus == Some(i) && !st.in_linear && ui.memory(|m| m.has_focus(id)) {
-                    let pos = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index);
-                    let len = text.chars().count();
-                    if pos == Some(egui::text::CharIndex(len)) && ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-                        hop = eqedit::next_slot(Some(i), count, false).filter(|n| *n > i);
-                    } else if pos == Some(egui::text::CharIndex(0)) && ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-                        hop = i.checked_sub(1);
-                    }
-                }
-                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(270.0).font(theme::font(14.0)));
-                keep_tab(ui, id);
-                if st.want_focus == Some(i) {
-                    r.request_focus();
-                    r.scroll_to_me(None);
-                    // Land the caret after the text, ready to type.
-                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
-                    state.store(ui.ctx(), id);
-                }
-                if r.has_focus() {
-                    st.focus = Some(i);
-                    st.in_linear = false;
-                }
-                if r.changed() {
-                    edited.push((i, text.clone()));
-                }
-            });
-        }
-    });
-    st.want_focus = hop;
-    for (i, text) in edited {
-        // Typing ^ _ / or sqrt builds the structure in place and moves on to its first blank.
-        if let Some(next) = eqedit::set_slot_parsed(&mut st.math, i, &text) {
-            st.focus = Some(next);
-            st.want_focus = Some(next);
-        }
-        st.tree_edited();
-    }
-    if let Some(h) = hop {
-        st.focus = Some(h);
+        st.touched = ui.input(|i| i.time);
     }
 }
 
 pub fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
-    ui.set_min_width(PREVIEW_W + 14.0);
+    ui.set_min_width(CANVAS_W + 14.0);
     if d.eq.is_none() {
         d.eq = Some(Box::new(EqState::load(&mut app.session, &d.params)));
     }
     let Some(st) = d.eq.as_deref_mut() else { return true };
 
-    // Tab / Shift-Tab step through the slots (before the fields are drawn, so the key is ours).
-    let (back, fwd) = ui.ctx().input_mut(|i| (i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Tab)));
-    if back || fwd {
-        let n = eqedit::slots(&mut st.math).len().min(MAX_SLOT_FIELDS);
-        let cur = if st.in_linear { None } else { st.focus };
-        st.want_focus = eqedit::next_slot(cur, n, back);
-    }
-
     palette(ui, st);
     ui.add_space(4.0);
-    preview(ui, st);
+    canvas(ui, st);
     ui.add_space(4.0);
-    slot_fields(ui, st);
 
-    // Linear text: the fast path.
+    // Linear text: the secondary way in.
     ui.horizontal(|ui| {
         ui.add_sized(vec2(110.0, 20.0), egui::Label::new("Linear text:"));
-        let id = egui::Id::new("eq-linear");
         let r = ui.add(
             egui::TextEdit::singleline(&mut st.linear)
-                .id(id)
+                .id(egui::Id::new("eq-linear"))
                 .desired_width(400.0)
                 .font(theme::font(14.0))
                 .hint_text("a^2+b^2=c^2, x=(-b±sqrt(b^2-4ac))/2a"),
         );
-        keep_tab(ui, id);
-        if !st.started {
-            st.started = true;
-            r.request_focus();
-        }
-        if r.has_focus() {
-            st.in_linear = true;
-        }
         if r.changed() {
             st.linear_edited();
         }
     });
-    let mut display = st.math.para;
+    let mut display = st.ed.math().para;
     if ui.checkbox(&mut display, "Display on its own line").changed() {
-        st.math.para = display;
+        st.ed.math_mut().para = display;
     }
     // One line is always reserved for the error, so showing it does not move the buttons.
-    ui.allocate_ui_with_layout(vec2(PREVIEW_W, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(CANVAS_W, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         if let Some(e) = &st.error {
             ui.colored_label(Tokens::get(ui.ctx()).accent, e);
         }
@@ -398,11 +427,11 @@ pub fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
     let editing = st.target.is_some();
     let (ok, cancel) = buttons(ui, if editing { "Update" } else { "Insert" });
     if ok {
-        if st.is_blank() {
+        if st.ed.is_blank() {
             st.error = Some("Type or build an equation first.".into());
             return false;
         }
-        let mut p = json!({"omml": to_omml(&st.math)});
+        let mut p = json!({"omml": to_omml(st.ed.math())});
         if let (Some(t), Some(o)) = (&st.target, p.as_object_mut())
             && let Some(src) = t.as_object()
         {
@@ -458,8 +487,35 @@ mod tests {
         app.dialog = Some(d);
     }
 
+    fn opened() -> Harness<'static, SlideApp> {
+        let mut a = app();
+        open(&mut a, Value::Null);
+        let mut h = harness(a);
+        h.run();
+        h.run();
+        h
+    }
+
     fn shape_count(app: &SlideApp) -> usize {
         app.session.active().and_then(|s| s.current_slide()).map(|s| s.shapes.len()).unwrap_or(0)
+    }
+
+    fn st<'a>(h: &'a Harness<'static, SlideApp>) -> &'a EqState {
+        h.state().dialog.as_ref().and_then(|d| d.eq.as_deref()).expect("dialog state")
+    }
+
+    fn typ(h: &mut Harness<'static, SlideApp>, text: &str) {
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+    }
+
+    fn press(h: &mut Harness<'static, SlideApp>, key: Key) {
+        h.key_press(key);
+        h.run();
+    }
+
+    fn lin(h: &Harness<'static, SlideApp>) -> String {
+        to_linear(st(h).ed.math()).replace(' ', "").replace(['(', ')'], "")
     }
 
     #[test]
@@ -478,49 +534,168 @@ mod tests {
     }
 
     #[test]
-    fn palette_template_then_slots_then_insert() {
+    fn typing_x_caret_2_raises_the_exponent_at_once() {
+        let mut h = opened();
+        typ(&mut h, "x");
+        typ(&mut h, "^");
+        // The superscript exists the moment ^ is typed, with the caret inside it.
+        assert_eq!(st(&h).ed.caret().path.len(), 1);
+        typ(&mut h, "2");
+        assert_eq!(lin(&h), "x^2");
+        let s = st(&h);
+        assert!(matches!(s.ed.math().body.first(), Some(deckcraft_math::Node::Script { sup: Some(_), .. })));
+        // The canvas drew it raised: the exponent's caret sits above the base's.
+        let cv = s.canvas.as_ref().expect("canvas");
+        let sup = cv.layout.caret_rect(s.ed.caret()).expect("sup caret");
+        let base = cv.layout.caret_rect(&Caret { path: vec![], pos: 0 }).expect("base caret");
+        assert!(sup.y0 < base.y0, "{sup:?} {base:?}");
+        assert!(cv.px[0] > 1 && cv.px[1] > 1);
+        // Right arrow leaves the superscript; the next characters go on the line.
+        press(&mut h, Key::ArrowRight);
+        assert!(st(&h).ed.caret().path.is_empty());
+        typ(&mut h, "+1");
+        assert_eq!(lin(&h), "x^2+1");
+        assert_eq!(st(&h).linear.replace(' ', ""), "x^2+1", "the linear field follows");
+    }
+
+    #[test]
+    fn underscore_slash_sqrt_and_greek_names() {
+        let mut h = opened();
+        typ(&mut h, "a_1");
+        assert_eq!(lin(&h), "a_1");
+        press(&mut h, Key::ArrowRight);
+        typ(&mut h, "/");
+        // The term before the slash became the numerator and the caret is in the denominator.
+        assert!(matches!(st(&h).ed.math().body.first(), Some(deckcraft_math::Node::Frac { .. })));
+        assert_eq!(st(&h).ed.caret().path, vec![(0, 1)]);
+        typ(&mut h, "sqrt");
+        typ(&mut h, "alpha");
+        let l = lin(&h);
+        assert!(l.contains('√') && l.contains('α'), "{l}");
+    }
+
+    #[test]
+    fn arrows_and_backspace_edit_the_tree() {
+        let mut h = opened();
+        typ(&mut h, "a/b");
+        press(&mut h, Key::ArrowUp);
+        assert_eq!(st(&h).ed.caret().path, vec![(0, 0)], "Up goes to the numerator");
+        press(&mut h, Key::ArrowDown);
+        assert_eq!(st(&h).ed.caret().path, vec![(0, 1)]);
+        press(&mut h, Key::ArrowLeft);
+        press(&mut h, Key::ArrowLeft);
+        assert_eq!(st(&h).ed.caret().path, vec![(0, 0)], "Left crosses into the numerator");
+        press(&mut h, Key::Home);
+        press(&mut h, Key::Backspace);
+        assert_eq!(lin(&h), "ab", "Backspace at the start unwraps the fraction");
+        press(&mut h, Key::Delete);
+        assert_eq!(lin(&h), "b");
+        press(&mut h, Key::End);
+        press(&mut h, Key::Backspace);
+        assert!(st(&h).ed.is_blank());
+    }
+
+    #[test]
+    fn shift_arrows_select_and_a_palette_click_wraps_the_selection() {
+        let mut h = opened();
+        typ(&mut h, "xy");
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+        h.run();
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+        h.run();
+        assert_eq!(st(&h).ed.selection(), Some((0, 2)));
+        h.get_by_label("\u{221A}").click_accesskit();
+        h.run();
+        h.run();
+        assert!(matches!(st(&h).ed.math().body.first(), Some(deckcraft_math::Node::Rad { body, .. }) if deckcraft_math::units(body) == 2));
+        // The canvas has the keyboard again: typing continues inside the root.
+        typ(&mut h, "z");
+        assert_eq!(lin(&h), "√xyz");
+    }
+
+    #[test]
+    fn palette_structures_insert_at_the_caret() {
+        let mut h = opened();
+        typ(&mut h, "b");
+        h.get_by_label("x^n").click_accesskit();
+        h.run();
+        h.run();
+        typ(&mut h, "2");
+        assert_eq!(lin(&h), "b^2");
+        press(&mut h, Key::ArrowRight);
+        h.get_by_label("a/b").click_accesskit();
+        h.run();
+        h.run();
+        assert!(matches!(st(&h).ed.math().body.last(), Some(deckcraft_math::Node::Frac { .. })), "{:?}", st(&h).ed.math().body);
+    }
+
+    #[test]
+    fn empty_places_show_boxes_and_the_caret_blinks_in_place() {
+        let mut h = opened();
+        typ(&mut h, "a/");
+        let s = st(&h);
+        // The blank denominator is drawn as a box, and the tree still has no text in it.
+        assert!(to_linear(&s.ed.display_math()).contains('\u{25A1}'));
+        assert!(!to_linear(s.ed.math()).contains('\u{25A1}'));
+        let cv = s.canvas.as_ref().expect("canvas");
+        assert!(cv.layout.caret_rect(s.ed.caret()).is_some(), "caret has a rectangle inside the empty denominator");
+    }
+
+    #[test]
+    fn clicking_the_canvas_places_the_caret() {
+        let mut h = opened();
+        typ(&mut h, "ab+cd");
+        // Click at the start of the equation.
+        let (rect, hit) = {
+            let s = st(&h);
+            let cv = s.canvas.as_ref().expect("canvas");
+            let r = cv.layout.caret_rect(&Caret { path: vec![], pos: 1 }).expect("rect");
+            let (o, k) = s.view;
+            (r, pos2(o.x + r.x0 as f32 * k, o.y + (r.y0 + r.y1) as f32 * 0.5 * k))
+        };
+        assert!(rect.y1 > rect.y0);
+        h.event(egui::Event::PointerMoved(hit));
+        h.event(egui::Event::PointerButton { pos: hit, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run();
+        h.event(egui::Event::PointerButton { pos: hit, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run();
+        assert_eq!(st(&h).ed.caret().pos, 1, "caret between a and b");
+        typ(&mut h, "x");
+        assert_eq!(lin(&h), "axb+cd");
+    }
+
+    #[test]
+    fn linear_field_is_still_a_way_in() {
+        let mut h = opened();
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.run();
+        typ(&mut h, "x^2+1");
+        h.run();
+        assert_eq!(lin(&h), "x^2+1");
+        assert!(st(&h).canvas.as_ref().is_some_and(|c| c.shown.body.len() >= 2), "the canvas follows the linear field");
+        h.get_by_label("Insert").click_accesskit();
+        h.run();
+        assert!(h.state().dialog.is_none());
+    }
+
+    #[test]
+    fn typed_equation_inserts_with_the_command() {
         let mut a = app();
         open(&mut a, Value::Null);
         let before = shape_count(&a);
         let mut h = harness(a);
         h.run();
         h.run();
-        h.get_by_label("a/b").click_accesskit();
-        h.run();
-        // The numerator has the keyboard: type, Tab to the denominator, type.
-        h.event(egui::Event::Text("a".into()));
-        h.run();
-        h.key_press(Key::Tab);
-        h.run();
-        h.event(egui::Event::Text("b".into()));
-        h.run();
+        typ(&mut h, "x^2");
+        press(&mut h, Key::ArrowRight);
+        typ(&mut h, "+1");
         h.get_by_label("Insert").click_accesskit();
         h.run();
         let app = h.state();
         assert_eq!(shape_count(app), before + 1, "the equation was inserted");
         assert!(app.dialog.is_none(), "the dialog closed");
-        let lin = app.session.active().and_then(|s| s.current_slide()).and_then(|s| s.shapes.last()).and_then(|s| s.text.as_ref()).map(|t| t.text());
-        assert!(lin.as_ref().is_some_and(|l| l.contains('a') && l.contains('b')), "{lin:?}");
-    }
-
-    #[test]
-    fn linear_field_fast_path_inserts_and_previews() {
-        let mut a = app();
-        open(&mut a, Value::Null);
-        let before = shape_count(&a);
-        let mut h = harness(a);
-        h.run();
-        h.run();
-        // The linear field has the keyboard when the dialog opens.
-        h.event(egui::Event::Text("x^2+1".into()));
-        h.run();
-        h.run();
-        let ready = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).is_some_and(|e| e.preview.as_ref().is_some_and(|(_, t)| t.is_some()));
-        assert!(ready, "the live preview rendered");
-        h.get_by_label("Insert").click_accesskit();
-        h.run();
-        assert_eq!(shape_count(h.state()), before + 1);
-        assert!(h.state().dialog.is_none());
+        let text = app.session.active().and_then(|s| s.current_slide()).and_then(|s| s.shapes.last()).and_then(|s| s.text.as_ref()).map(|t| t.text());
+        assert!(text.as_ref().is_some_and(|l| l.contains('x') && l.contains('2')), "{text:?}");
     }
 
     #[test]
@@ -533,13 +708,11 @@ mod tests {
         let mut h = harness(a);
         h.run();
         h.run();
-        let loaded = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).map(|e| e.linear.clone());
-        assert_eq!(loaded.as_deref().map(|l| l.replace(' ', "")), Some("a/b".to_string()));
-        // Edit a slot: Tab goes from the linear field to the first slot (the numerator).
-        h.key_press(Key::Tab);
-        h.run();
-        h.event(egui::Event::Text("z".into()));
-        h.run();
+        assert_eq!(st(&h).linear.replace(' ', ""), "a/b");
+        // The caret starts at the end of the equation; walk into the numerator and add to it.
+        press(&mut h, Key::Home);
+        press(&mut h, Key::ArrowRight);
+        typ(&mut h, "z");
         h.get_by_label("Update").click_accesskit();
         h.run();
         let app = h.state();
@@ -557,12 +730,8 @@ mod tests {
 
     #[test]
     fn insert_with_nothing_typed_keeps_the_dialog_open() {
-        let mut a = app();
-        open(&mut a, Value::Null);
-        let before = shape_count(&a);
-        let mut h = harness(a);
-        h.run();
-        h.run();
+        let mut h = opened();
+        let before = shape_count(h.state());
         h.get_by_label("Insert").click_accesskit();
         h.run();
         assert!(h.state().dialog.is_some());
@@ -570,37 +739,15 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_caret_in_a_slot_builds_the_exponent_and_superscript_wraps_the_base() {
-        let mut a = app();
-        open(&mut a, Value::Null);
-        let mut h = harness(a);
-        h.run();
-        h.run();
-        // Linear field: "b", then the Superscript button wraps it instead of adding a new base.
-        h.event(egui::Event::Text("b".into()));
-        h.run();
-        h.get_by_label("x^n").click_accesskit();
-        h.run();
-        h.run();
-        h.event(egui::Event::Text("2".into()));
-        h.run();
-        let lin = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).map(|e| e.linear.replace(' ', ""));
-        assert_eq!(lin.as_deref(), Some("b^2"));
-
-        // Slots: typing "c^" in a fresh slot builds the script and puts the caret in the exponent.
-        let mut a = app();
-        open(&mut a, Value::Null);
-        let mut h = harness(a);
-        h.run();
-        h.run();
-        h.get_by_label("a/b").click_accesskit();
-        h.run();
-        h.event(egui::Event::Text("c^".into()));
-        h.run();
-        h.run();
-        h.event(egui::Event::Text("3".into()));
-        h.run();
-        let lin = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).map(|e| e.linear.replace(' ', ""));
-        assert!(lin.as_deref().is_some_and(|l| l.contains("c^3")), "{lin:?}");
+    fn hostile_input_in_the_dialog_does_not_panic() {
+        let mut h = opened();
+        let keys = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End, Key::Backspace, Key::Delete];
+        let texts = ["x^", "_", "/", "sqrt", "pi", "(", "2", "^^^"];
+        for i in 0..60usize {
+            typ(&mut h, texts[i % texts.len()]);
+            press(&mut h, keys[(i * 5 + 3) % keys.len()]);
+        }
+        assert!(st(&h).ed.is_valid());
+        assert!(h.state().dialog.is_some());
     }
 }
