@@ -204,8 +204,8 @@ fn classify(c: char) -> Class {
 fn gap(prev: Class, next: Class, script: bool) -> f64 {
     // A little tighter than TeX's 4/18 and 5/18 (the serif face has wide side bearings), and a
     // small space kept in script size so "1+x" in a script-size denominator does not run together.
-    let med = if script { 3.0 / 18.0 } else { 4.0 / 18.0 };
-    let thick = if script { 0.0 } else { 5.0 / 18.0 };
+    let med = if script { 3.5 / 18.0 } else { 5.0 / 18.0 };
+    let thick = if script { 0.0 } else { 6.0 / 18.0 };
     let thin = 3.0 / 18.0;
     match (prev, next) {
         (Class::None, _) => 0.0,
@@ -537,7 +537,14 @@ impl Lay {
                 let k = if matches!(other, Node::Nary { .. }) { Class::Op } else { Class::Ord };
                 self.push_gap(parts, *prev, k, st);
                 let b = self.structure(other, st, depth + 1);
-                parts.push(b);
+                if matches!(other, Node::Delim { .. }) {
+                    // Breathing room so `n(` and `)(` do not crowd.
+                    parts.push(MathBox::space(0.04 * sz));
+                    parts.push(b);
+                    parts.push(MathBox::space(0.04 * sz));
+                } else {
+                    parts.push(b);
+                }
                 *prev = Class::Ord;
             }
         }
@@ -709,7 +716,7 @@ impl Lay {
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = self.hbar(sz);
         // TeX clearance under the bar, so nested bars stay visibly apart.
-        let bar_top = body.asc + 0.27 * sz + t;
+        let bar_top = body.asc + 0.32 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
@@ -719,23 +726,23 @@ impl Lay {
         let top = -bar_top;
         let left = 0.04 * sz + t;
         // The check mark grows with the root: its down stroke is about half the total height.
-        let tall = (0.7 * total).max(0.65 * sz).min(total * 0.85);
+        let tall = (0.6 * total).max(0.6 * sz).min(total * 0.8);
         let hook_y = bottom - tall;
         let c0 = (pre + left, hook_y + 0.05 * sz);
         let c1 = (c0.0 + 0.09 * sz, hook_y);
         let c2 = (c1.0 + 0.1 * sz + 0.16 * tall, bottom - t / 2.0);
-        let dxu = 0.26 * sz + 0.2 * (total - tall).clamp(0.0, 3.0 * sz);
+        let dxu = 0.3 * sz + 0.14 * (total - tall).clamp(0.0, 3.0 * sz);
         let c3 = (c2.0 + dxu, top + t / 2.0);
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
         let end = end_body + bw + 0.03 * sz;
         // Thin tick, heavy down stroke, thin up stroke and bar: the contrast of a typeset radical.
-        let heavy = t * 2.6;
-        let c2 = (c2.0, c2.1 - heavy * 0.6);
+        let heavy = t * 1.7;
+        let c2 = (c2.0, c2.1 - heavy * 0.4);
         let mut sign = BezPath::new();
-        add_segment(&mut sign, c0, c1, t * 0.9, true);
+        add_segment(&mut sign, c0, c1, t * 0.8, true);
         add_segment(&mut sign, c1, c2, heavy, false);
-        add_segment(&mut sign, c2, c3, t * 1.25, true);
+        add_segment(&mut sign, c2, c3, t, true);
         add_segment(&mut sign, (c3.0 - t * 0.3, c3.1), (end, c3.1), t, false);
         let mut out = MathBox::default();
         out.path(sign);
@@ -829,14 +836,14 @@ impl Lay {
             '\u{2211}' => {
                 // Thin bars with small serifs, a thin upper diagonal and a heavy lower one.
                 w = 0.86 * h;
-                let tb = (self.hbar(sz) * 1.3).min(0.06 * h);
+                let tb = (self.hbar(sz) * 1.2).min(0.055 * h);
                 let at = |x: f64, y: f64| (pad + x, top + y);
-                let (sw, sh) = (0.06 * h, 0.15 * h);
+                let (sw, sh) = (0.045 * h, 0.11 * h);
                 add_poly(&mut p, &[at(0.0, 0.0), at(w, 0.0), at(w, sh), at(w - sw, sh), at(w - sw, tb), at(0.0, tb)]);
                 add_poly(&mut p, &[at(0.0, h), at(w, h), at(w, h - sh), at(w - sw, h - sh), at(w - sw, h - tb), at(0.0, h - tb)]);
                 let m = (0.56 * w, h / 2.0);
-                add_segment(&mut p, at(0.05 * w, tb * 0.5), at(m.0, m.1), 0.04 * h, true);
-                add_segment(&mut p, at(m.0, m.1), at(0.1 * w, h - tb * 0.5), 0.085 * h, true);
+                add_segment(&mut p, at(0.05 * w, tb * 0.5), at(m.0, m.1), 0.05 * h, true);
+                add_segment(&mut p, at(m.0, m.1), at(0.1 * w, h - tb * 0.5), 0.07 * h, true);
             }
             '\u{220F}' => {
                 w = 0.9 * h;
