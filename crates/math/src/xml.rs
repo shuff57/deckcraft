@@ -9,6 +9,7 @@ pub const XML_DEPTH: usize = 2 * MAX_DEPTH + 8;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum XNode {
@@ -23,7 +24,7 @@ pub struct XEl {
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XNode>,
     /// `xmlns` declarations from ancestors that this element's subtree actually uses (bounded).
-    pub inherited_ns: Vec<(String, String)>,
+    pub inherited_ns: Arc<Vec<(String, String)>>,
     /// True when the element is in the OMML namespace (by URI; an unbound `m` or empty prefix
     /// counts, so bare fragments without declarations still read).
     pub math: bool,
@@ -118,7 +119,7 @@ pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
     out.push('<');
     out.push_str(&e.name);
     if with_inherited {
-        for (k, v) in &e.inherited_ns {
+        for (k, v) in e.inherited_ns.iter() {
             if !e.attrs.iter().any(|(ak, _)| ak == k) {
                 out.push(' ');
                 out.push_str(k);
@@ -160,7 +161,7 @@ fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
             a.decode_and_unescape_value(reader.decoder()).map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
         attrs.push((k, clean(&v)));
     }
-    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![], math: false, ns_lost: false };
+    let mut el = XEl { name, attrs, children: vec![], inherited_ns: Arc::default(), math: false, ns_lost: false };
     cap_decls(&mut el);
     el
 }
@@ -186,6 +187,15 @@ const MAX_INHERIT_ELEM: usize = 8 * 1024;
 const MAX_INHERIT_DOC: usize = 256 * 1024;
 
 type Scope = HashMap<String, Vec<String>>;
+
+/// Identical inherited-declaration sets are shared; the document budget is charged once per
+/// distinct set, so large equations of ordinary runs cost almost nothing.
+type Interner = HashMap<Vec<(String, String)>, Arc<Vec<(String, String)>>>;
+
+struct Budget {
+    left: usize,
+    sets: Interner,
+}
 
 fn is_decl(k: &str) -> bool {
     k == "xmlns" || k.starts_with("xmlns:")
@@ -259,7 +269,7 @@ fn leave(el: &XEl, scope: &mut Scope) {
 
 /// Finish an element: names not declared within its own subtree are resolved against the scope
 /// of its ancestors (lazily, only for prefixes actually used) and the rest bubbles to the parent.
-fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Option<&mut BTreeSet<String>>, budget: &mut usize) {
+fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Option<&mut BTreeSet<String>>, budget: &mut Budget) {
     for (k, _) in &el.attrs {
         if is_decl(k) {
             unbound.remove(k.as_str());
@@ -267,16 +277,28 @@ fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Op
     }
     // `scope` still holds this element's own declarations, which were just removed from `unbound`.
     let mut used = 0usize;
+    let mut mine: Vec<(String, String)> = vec![];
     for k in &unbound {
         if let Some(v) = scope.get(k).and_then(|v| v.last()) {
             let cost = k.len() + v.len() + 4;
-            if used + cost > MAX_INHERIT_ELEM || cost > *budget {
+            if used + cost > MAX_INHERIT_ELEM {
                 el.ns_lost = true;
                 continue;
             }
             used += cost;
-            *budget -= cost;
-            el.inherited_ns.push((k.clone(), v.clone()));
+            mine.push((k.clone(), v.clone()));
+        }
+    }
+    if !mine.is_empty() {
+        if let Some(shared) = budget.sets.get(&mine) {
+            el.inherited_ns = Arc::clone(shared);
+        } else if used > budget.left {
+            el.ns_lost = true;
+        } else {
+            budget.left -= used;
+            let shared = Arc::new(mine.clone());
+            budget.sets.insert(mine, Arc::clone(&shared));
+            el.inherited_ns = shared;
         }
     }
     if let Some(p) = parent {
@@ -297,8 +319,8 @@ pub fn parse(xml: &str) -> Vec<XEl> {
     let mut nodes = 0usize;
     let mut unb: Vec<BTreeSet<String>> = vec![];
     let mut scope: Scope = HashMap::new();
-    let mut budget = MAX_INHERIT_DOC;
-    let close = |stack: &mut Vec<XEl>, unb: &mut Vec<BTreeSet<String>>, scope: &mut Scope, roots: &mut Vec<XEl>, budget: &mut usize| {
+    let mut budget = Budget { left: MAX_INHERIT_DOC, sets: HashMap::new() };
+    let close = |stack: &mut Vec<XEl>, unb: &mut Vec<BTreeSet<String>>, scope: &mut Scope, roots: &mut Vec<XEl>, budget: &mut Budget| {
         if let Some(mut el) = stack.pop() {
             let mine = unb.pop().unwrap_or_default();
             finish(&mut el, mine, scope, unb.last_mut(), budget);

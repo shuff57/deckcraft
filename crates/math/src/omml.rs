@@ -127,6 +127,13 @@ fn opt_seq(e: &XEl, local: &str) -> Option<Seq> {
     child(e, local).map(convert_children)
 }
 
+/// Like [`opt_seq`], but a part flagged hidden is dropped only when it is empty: hidden content
+/// is kept so that an edit does not lose it.
+fn hidable_seq(e: &XEl, props: &str, flag_name: &str, local: &str) -> Option<Seq> {
+    let s = opt_seq(e, local);
+    if flag(e, props, flag_name) { s.filter(|q| !q.is_empty()) } else { s }
+}
+
 fn val_of(e: &XEl, props: &str, local: &str) -> Option<String> {
     child(e, props).and_then(|p| child(p, local)).map(|c| c.attr_local("val").unwrap_or("").to_string())
 }
@@ -205,8 +212,7 @@ fn convert_el(e: &XEl, out: &mut Seq) {
         }
         "f" => out.push(keep(Node::Frac { num: seq_of(e, "num"), den: seq_of(e, "den") }, extra_pr(e, &[]))),
         "rad" => {
-            let hide = flag(e, "radPr", "degHide");
-            let deg = if hide { None } else { opt_seq(e, "deg") };
+            let deg = hidable_seq(e, "radPr", "degHide", "deg");
             out.push(keep(Node::Rad { deg, body: seq_of(e, "e") }, extra_pr(e, &["degHide"])));
         }
         "sSup" => out.push(keep(Node::Script { base: seq_of(e, "e"), sub: None, sup: Some(seq_of(e, "sup")) }, extra_pr(e, &[]))),
@@ -220,8 +226,8 @@ fn convert_el(e: &XEl, out: &mut Seq) {
                 Some(v) => v.chars().next().unwrap_or('\0'),
                 None => '\u{222B}',
             };
-            let sub = if flag(e, "naryPr", "subHide") { None } else { opt_seq(e, "sub") };
-            let sup = if flag(e, "naryPr", "supHide") { None } else { opt_seq(e, "sup") };
+            let sub = hidable_seq(e, "naryPr", "subHide", "sub");
+            let sup = hidable_seq(e, "naryPr", "supHide", "sup");
             let mut pr = extra_pr(e, &["chr", "subHide", "supHide"]);
             // The writer supplies the usual limit placement; only a different one is preserved.
             let usual = if matches!(op, '\u{222B}'..='\u{2233}') { "subSup" } else { "undOvr" };

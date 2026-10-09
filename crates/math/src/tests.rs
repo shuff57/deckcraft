@@ -975,3 +975,26 @@ fn namespace_declaration_amplification_is_bounded() {
         }
     }
 }
+
+const NS_HDR: &str =
+    "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"";
+
+#[test]
+fn large_equation_keeps_tail_after_edit() {
+    let mut src = format!("<m:oMath {NS_HDR}>");
+    for _ in 0..6000 {
+        src.push_str("<m:r><a:rPr sz=\"2000\"/><m:t>x</m:t></m:r>");
+    }
+    src.push_str("<m:phant><m:e><m:r><m:t>KEEPME</m:t></m:r></m:e></m:phant></m:oMath>");
+    let out = to_omml(&from_omml(&src));
+    assert!(out.contains("KEEPME"));
+    assert_eq!(out.matches("<a:rPr").count(), 6000);
+}
+
+#[test]
+fn hidden_part_with_content_is_kept() {
+    let src = format!(
+        "<m:oMath {NS_HDR}><m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg><m:r><m:t>3</m:t></m:r></m:deg><m:e><m:r><m:t>x</m:t></m:r></m:e></m:rad></m:oMath>"
+    );
+    assert!(to_omml(&from_omml(&src)).contains(">3<"));
+}
