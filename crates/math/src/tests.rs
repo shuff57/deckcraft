@@ -239,7 +239,7 @@ fn linear_caret_cases() {
     assert_eq!(from_linear("x^2").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("2")) }]);
     assert_eq!(from_linear("x^10").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("10")) }]);
     assert_eq!(from_linear("e^n").body, vec![Node::Script { base: txt("e"), sub: None, sup: Some(txt("n")) }]);
-    assert_eq!(from_linear("x^-1").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("-1")) }]);
+    assert_eq!(from_linear("x^-1").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("\u{2212}1")) }]);
     assert_eq!(from_linear("x^(n+1)").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("n+1")) }]);
     // Only the operand binds; the rest stays plain text.
     assert_eq!(from_linear("x^2+1").body, vec![Node::Script { base: txt("x"), sub: None, sup: Some(txt("2")) }, Node::Text("+1".into())]);
@@ -348,7 +348,7 @@ fn linear_spaced_fraction() {
 
 #[test]
 fn linear_coefficient_denominator() {
-    assert_eq!(from_linear("-b/2a").body, vec![Node::Text("-".into()), Node::Frac { num: txt("b"), den: txt("2a") }]);
+    assert_eq!(from_linear("-b/2a").body, vec![Node::Text("\u{2212}".into()), Node::Frac { num: txt("b"), den: txt("2a") }]);
     assert_eq!(to_linear(&from_linear("1/2a")), "1/2a");
 }
 
@@ -438,7 +438,7 @@ fn linear_latex_input() {
     assert_eq!(from_linear("\\{ a \\}").body, vec![Node::Delim { open: "{".into(), close: "}".into(), sep: "|".into(), items: vec![txt(" a ")] }]);
     assert_eq!(from_linear("\\lim_{x\\to0} f").body[0], Node::Limit { lower: true, base: vec![plain("lim")], lim: txt("x→0") });
     // Unknown commands and dangling backslashes stay as text.
-    assert_eq!(from_linear("\\foo").body, txt("foo"));
+    assert_eq!(from_linear("\\foo").body, txt("\\foo"));
     assert_eq!(from_linear("a\\").body, txt("a\\"));
     // Deeply nested commands are bounded.
     let _ = from_linear(&"\\frac".repeat(5000));
@@ -476,4 +476,126 @@ fn templates_matrices_are_parenthesised() {
     for t in templates() {
         assert!(!to_omml(&t.math).contains("<m:oMath><m:oMathParaPr"));
     }
+}
+
+// ---- round 3: bounded recursion, structure fixes -------------------------------------------
+
+/// Run `f` on a 1 MB stack (the wasm default) so recursion bugs abort the test.
+fn small_stack<F: FnOnce() + Send + 'static>(f: F) {
+    let h = std::thread::Builder::new().stack_size(1 << 20).spawn(f);
+    assert!(h.is_ok_and(|h| h.join().is_ok()), "overflowed or panicked on a 1 MB stack");
+}
+
+fn depth_of(s: &[Node]) -> usize {
+    super::linear::seq_depth_for_tests(s)
+}
+
+#[test]
+fn adversarial_typed_input_is_bounded() {
+    small_stack(|| {
+        let cases: Vec<String> = vec![
+            "sum_".repeat(5000),
+            "int_".repeat(5000),
+            "lim_".repeat(5000),
+            "sum^".repeat(5000),
+            "x^".repeat(50000),
+            "x_".repeat(50000),
+            "a/".repeat(50000),
+            "/".repeat(50000),
+            "(".repeat(50000),
+            "sin ".repeat(20000),
+            "\\sqrt{".repeat(5000),
+            "root(".repeat(5000),
+            "\\begin{pmatrix}".repeat(3000),
+            "\\binom".repeat(5000),
+            "\\vec".repeat(5000),
+            "matrix(".repeat(5000),
+            "x^2^".repeat(20000),
+            "a/b".repeat(20000),
+        ];
+        for c in &cases {
+            let m = from_linear(c);
+            assert!(depth_of(&m.body) < 400, "tree too deep for {:?}", c.chars().take(12).collect::<String>());
+            let _ = to_linear(&m);
+            let _ = to_omml(&m);
+            let _ = m.clone();
+            assert_eq!(m, m.clone());
+        }
+    });
+}
+
+#[test]
+fn nary_body_keeps_its_fraction() {
+    let m = from_linear("sum_(i=1)^n 1/i");
+    assert_eq!(
+        m.body,
+        vec![Node::Nary { op: '∑', sub: Some(txt("i=1")), sup: Some(txt("n")), body: vec![Node::Frac { num: txt("1"), den: txt("i") }] }]
+    );
+    let k = from_linear("sum_(k=0)^infty x^k/k!");
+    match k.body.as_slice() {
+        [Node::Nary { body, .. }] => {
+            assert!(matches!(body.as_slice(), [Node::Frac { den, .. }] if den == &txt("k!")), "{body:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(from_linear("int_0^1 1/x dx").body.as_slice(), [Node::Nary { .. }]));
+    assert_eq!(from_linear("n!/k!").body, vec![Node::Frac { num: txt("n!"), den: txt("k!") }]);
+    let back = from_linear(&to_linear(&m));
+    assert_eq!(back, m);
+}
+
+#[test]
+fn function_names_are_not_split_by_scripts() {
+    for src in ["sin^2 x", "\\sin^2 x"] {
+        let m = from_linear(src);
+        assert_eq!(m.body, vec![Node::Script { base: vec![plain("sin")], sub: None, sup: Some(txt("2")) }, Node::Text(" x".into())], "{src}");
+    }
+    assert!(matches!(from_linear("log_2 x").body.as_slice(), [Node::Script { sub: Some(_), .. }, _]));
+    assert_eq!(from_linear("sin^2 x"), from_linear(&to_linear(&from_linear("sin^2 x"))));
+    assert_eq!(lin("sin^2 x"), "sin^2 x");
+}
+
+#[test]
+fn latex_structures_parse() {
+    let pm = from_linear("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}");
+    assert_eq!(
+        pm.body,
+        vec![Node::Delim {
+            open: "(".into(),
+            close: ")".into(),
+            sep: "|".into(),
+            items: vec![vec![Node::Matrix { rows: vec![vec![txt("a"), txt("b")], vec![txt("c"), txt("d")]] }]],
+        }]
+    );
+    assert_eq!(from_linear("\\begin{bmatrix}1&2\\\\3&4\\end{bmatrix}").body.len(), 1);
+    let cs = from_linear("f(x)=\\begin{cases} 1 & x>0 \\\\ 0 & x\\le 0 \\end{cases}");
+    assert!(cs.body.iter().any(|n| matches!(n, Node::Delim { open, close, items, .. } if open == "{" && close.is_empty() && matches!(items.as_slice(), [it] if matches!(it.as_slice(), [Node::EqArr { rows }] if rows.len() == 2)))), "{cs:?}");
+    // Nested environments split only at their own level.
+    let nested = from_linear("\\begin{matrix}\\begin{matrix}a&b\\end{matrix}&c\\\\d&e\\end{matrix}");
+    assert!(matches!(nested.body.as_slice(), [Node::Matrix { rows }] if rows.len() == 2 && rows.first().is_some_and(|r| r.len() == 2)), "{nested:?}");
+    // Unterminated stays visible.
+    assert_eq!(from_linear("\\begin{pmatrix} a").body, txt("\\begin{pmatrix} a"));
+    assert!(matches!(
+        from_linear("\\binom{n}{k}").body.as_slice(),
+        [Node::Delim { open, items, .. }] if open == "(" && matches!(items.as_slice(), [it] if matches!(it.as_slice(), [Node::Matrix { rows }] if rows.len() == 2))
+    ));
+    assert_eq!(from_linear("\\vec{v}").body, vec![Node::Accent { ch: '\u{20D7}', body: txt("v") }]);
+    assert_eq!(from_linear("\\hat x").body, vec![Node::Accent { ch: '\u{0302}', body: txt("x") }]);
+    assert_eq!(from_linear("\\overline{AB}").body, vec![Node::Bar { top: true, body: txt("AB") }]);
+    assert_eq!(from_linear("\\mathbb{R}").body, txt("ℝ"));
+    assert_eq!(from_linear("\\mathcal{L}(x)").body.len(), 2);
+    assert_eq!(from_linear("root(3)(x)").body, vec![Node::Rad { deg: Some(txt("3")), body: txt("x") }]);
+    assert_eq!(from_linear("\\lim").body, txt("lim"));
+}
+
+#[test]
+fn matrix_cells_are_trimmed_and_minus_is_typographic() {
+    let a = from_linear("matrix(a & b @ c & d)");
+    let b = from_linear("matrix(a&b@c&d)");
+    assert_eq!(a, b);
+    assert_eq!(from_linear("x - y").body, txt("x \u{2212} y"));
+    assert_eq!(from_linear("-b").body, txt("\u{2212}b"));
+    assert_eq!(from_linear("a->b").body, txt("a→b"));
+    let q = from_linear("x = (-b +- sqrt(b^2 - 4ac)) / (2a)");
+    assert!(to_omml(&q).contains("\u{2212}b"));
 }

@@ -118,6 +118,23 @@ const ACCENTS: &[(&str, char)] = &[
     ("grave", '\u{0300}'),
 ];
 
+/// Operator names that LaTeX spells as commands and that print as plain words.
+const PASS: &[&str] = &["mod", "bmod", "pmod", "arg", "dim", "ker", "deg", "hom", "Pr", "lg", "sgn", "limsup", "liminf", "sup"];
+
+/// Double-struck capital for the common number sets; everything else is left alone.
+fn double_struck(c: char) -> char {
+    match c {
+        'C' => 'ℂ',
+        'H' => 'ℍ',
+        'N' => 'ℕ',
+        'P' => 'ℙ',
+        'Q' => 'ℚ',
+        'R' => 'ℝ',
+        'Z' => 'ℤ',
+        c => c,
+    }
+}
+
 const NARY: &[(&str, char)] =
     &[("sum", '∑'), ("prod", '∏'), ("int", '∫'), ("iint", '∬'), ("iiint", '∭'), ("oint", '∮'), ("bigcup", '⋃'), ("bigcap", '⋂')];
 
@@ -129,6 +146,62 @@ struct Parser {
     c: Vec<char>,
     pos: usize,
     depth: usize,
+    /// Lazily built bracket-match tables for `(`, `[` and `{` (one linear pass each).
+    tables: [Option<Vec<Option<usize>>>; 3],
+}
+
+impl Parser {
+    fn new(c: Vec<char>, depth: usize) -> Parser {
+        Parser { c, pos: 0, depth, tables: [None, None, None] }
+    }
+}
+
+const WS: fn(char) -> bool = |c| matches!(c, ' ' | '\t' | '\n' | '\r');
+
+/// Typographic minus for an ASCII hyphen.
+fn minus(c: char) -> char {
+    if c == '-' { '\u{2212}' } else { c }
+}
+
+/// Nesting depth of a node, counting at most `cap` levels (the walk itself is bounded by `cap`).
+fn node_depth(n: &Node, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let none: &[Node] = &[];
+    let mut kids: Vec<&[Node]> = Vec::new();
+    match n {
+        Node::Text(_) | Node::Styled { .. } | Node::Raw(_) => {}
+        Node::Frac { num, den } => kids.extend([num.as_slice(), den.as_slice()]),
+        Node::Rad { deg, body } => kids.extend([deg.as_deref().unwrap_or(none), body.as_slice()]),
+        Node::Script { base, sub, sup } => kids.extend([base.as_slice(), sub.as_deref().unwrap_or(none), sup.as_deref().unwrap_or(none)]),
+        Node::Nary { sub, sup, body, .. } => kids.extend([sub.as_deref().unwrap_or(none), sup.as_deref().unwrap_or(none), body.as_slice()]),
+        Node::Delim { items, .. } => kids.extend(items.iter().map(|i| i.as_slice())),
+        Node::Matrix { rows } => kids.extend(rows.iter().flatten().map(|c| c.as_slice())),
+        Node::EqArr { rows } => kids.extend(rows.iter().map(|r| r.as_slice())),
+        Node::Func { body, .. } | Node::Accent { body, .. } | Node::Bar { body, .. } | Node::GroupChr { body, .. } | Node::Boxed { body, .. } => {
+            kids.push(body.as_slice())
+        }
+        Node::Limit { base, lim, .. } => kids.extend([base.as_slice(), lim.as_slice()]),
+        Node::PreScript { sub, sup, base } => kids.extend([sub.as_slice(), sup.as_slice(), base.as_slice()]),
+    }
+    1 + kids.iter().map(|k| seq_depth(k, cap - 1)).max().unwrap_or(0)
+}
+
+fn seq_depth(s: &[Node], cap: usize) -> usize {
+    s.iter().map(|n| node_depth(n, cap)).max().unwrap_or(0)
+}
+
+/// Trim blanks off both ends of a cell.
+fn trim_seq(mut s: Seq) -> Seq {
+    if let Some(Node::Text(t)) = s.first_mut() {
+        *t = t.trim_start_matches(WS).to_string();
+    }
+    if let Some(Node::Text(t)) = s.last_mut() {
+        *t = t.trim_end_matches(WS).to_string();
+    }
+    s.retain(|n| !matches!(n, Node::Text(t) if t.is_empty()));
+    s
 }
 
 fn push_text(out: &mut Seq, s: &str) {
@@ -151,7 +224,7 @@ fn push_node(out: &mut Seq, n: Node) {
 
 /// Parse typed text into an equation. Never fails; bad input stays literal text.
 pub fn from_linear(s: &str) -> Math {
-    let mut p = Parser { c: s.chars().collect(), pos: 0, depth: 0 };
+    let mut p = Parser::new(s.chars().collect(), 0);
     Math::new(p.seq())
 }
 
@@ -169,7 +242,34 @@ impl Parser {
     }
 
     /// Index of the `cl` matching the `o` at `open`, if any.
-    fn matching(&self, open: usize, o: char, cl: char) -> Option<usize> {
+    fn matching(&mut self, open: usize, o: char, cl: char) -> Option<usize> {
+        let ti = match (o, cl) {
+            ('(', ')') => 0,
+            ('[', ']') => 1,
+            ('{', '}') => 2,
+            _ => return self.matching_scan(open, o, cl),
+        };
+        if self.tables.get(ti).is_some_and(|t| t.is_none()) {
+            let mut t: Vec<Option<usize>> = vec![None; self.c.len()];
+            let mut stack: Vec<usize> = Vec::new();
+            for (i, &ch) in self.c.iter().enumerate() {
+                if ch == o {
+                    stack.push(i);
+                } else if ch == cl
+                    && let Some(j) = stack.pop()
+                    && let Some(slot) = t.get_mut(j)
+                {
+                    *slot = Some(i);
+                }
+            }
+            if let Some(slot) = self.tables.get_mut(ti) {
+                *slot = Some(t);
+            }
+        }
+        self.tables.get(ti)?.as_ref()?.get(open).copied().flatten()
+    }
+
+    fn matching_scan(&self, open: usize, o: char, cl: char) -> Option<usize> {
         let mut d = 0usize;
         for i in open..self.c.len() {
             let ch = *self.c.get(i)?;
@@ -186,7 +286,7 @@ impl Parser {
     }
 
     fn sub(&self, from: usize, to: usize) -> Parser {
-        Parser { c: self.c.get(from..to).map(|s| s.to_vec()).unwrap_or_default(), pos: 0, depth: self.depth + 1 }
+        Parser::new(self.c.get(from..to).map(|s| s.to_vec()).unwrap_or_default(), self.depth + 1)
     }
 
     /// Parse a balanced `o ... cl` group at the cursor; returns the inner sequence.
@@ -246,6 +346,11 @@ impl Parser {
                 }
                 '/' => {
                     self.pos += 1;
+                    if out.last().is_some_and(|n| node_depth(n, MAX_DEPTH) + 1 >= MAX_DEPTH) {
+                        // Too deeply nested to wrap again: keep the slash literal.
+                        push_text(&mut out, "/");
+                        continue;
+                    }
                     let num = take_numerator(&mut out);
                     let den = self.denominator();
                     out.push(Node::Frac { num, den });
@@ -307,7 +412,7 @@ impl Parser {
                 }
                 c => {
                     self.pos += 1;
-                    push_text(&mut out, &c.to_string());
+                    push_text(&mut out, &minus(c).to_string());
                 }
             }
         }
@@ -356,6 +461,61 @@ impl Parser {
                 let den = self.brace_arg();
                 out.push(Node::Frac { num, den });
             }
+            "begin" => self.environment(out),
+            "binom" | "dbinom" | "tbinom" => {
+                let n = self.brace_arg();
+                let k = self.brace_arg();
+                let m = Node::Matrix { rows: vec![vec![n], vec![k]] };
+                out.push(Node::Delim { open: "(".into(), close: ")".into(), sep: "|".into(), items: vec![vec![m]] });
+            }
+            "mathbb" => {
+                let arg = self.brace_arg();
+                for n in arg {
+                    match n {
+                        Node::Text(t) => push_text(out, &t.chars().map(double_struck).collect::<String>()),
+                        n => push_node(out, n),
+                    }
+                }
+            }
+            "mathcal" | "mathscr" | "mathfrak" | "mathit" | "mathsf" | "mathtt" | "boldsymbol" | "bm" | "textit" | "textsf" | "emph" | "mbox"
+            | "hbox" | "mathnormal" => {
+                for n in self.brace_arg() {
+                    push_node(out, n);
+                }
+            }
+            "widehat" | "widetilde" | "overrightarrow" | "vec" | "hat" | "tilde" | "bar" | "dot" | "ddot" | "breve" | "check" | "acute" | "grave"
+                if {
+                    self.skip_ws();
+                    self.peek().is_some()
+                } =>
+            {
+                let name = match w.as_str() {
+                    "widehat" => "hat",
+                    "widetilde" => "tilde",
+                    "overrightarrow" => "vec",
+                    o => o,
+                };
+                let body = self.brace_arg();
+                if let Some((_, ch)) = ACCENTS.iter().find(|(n, _)| *n == name) {
+                    out.push(Node::Accent { ch: *ch, body });
+                }
+            }
+            "overline" | "underline" | "overbrace" | "underbrace" | "boxed" | "box" | "fbox"
+                if {
+                    self.skip_ws();
+                    self.peek() == Some('{')
+                } =>
+            {
+                let body = self.brace_arg();
+                out.push(match w.as_str() {
+                    "overline" => Node::Bar { top: true, body },
+                    "underline" => Node::Bar { top: false, body },
+                    "overbrace" => Node::GroupChr { ch: '\u{23DE}', top: true, body },
+                    "underbrace" => Node::GroupChr { ch: '\u{23DF}', top: false, body },
+                    "boxed" | "fbox" => Node::Boxed { border: true, body },
+                    _ => Node::Boxed { border: false, body },
+                });
+            }
             "left" | "right" | "big" | "Big" | "bigl" | "bigr" | "Bigl" | "Bigr" | "displaystyle" | "quad" | "qquad" => {}
             "text" | "textrm" | "mathrm" | "operatorname" | "mathbf" | "textbf" => {
                 let style = match w.as_str() {
@@ -379,8 +539,11 @@ impl Parser {
                     push_node(out, n);
                 } else if let Some((_, sym)) = SYMS.iter().find(|(n, _)| *n == w) {
                     push_text(out, sym);
-                } else {
+                } else if FUNCS.contains(&w.as_str()) || PASS.contains(&w.as_str()) {
                     push_text(out, &w);
+                } else {
+                    // Unknown command: keep it visible, backslash included.
+                    push_text(out, &format!("\\{w}"));
                 }
             }
         }
@@ -418,6 +581,149 @@ impl Parser {
         }
     }
 
+    fn at_str(&self, i: usize, s: &str) -> bool {
+        s.chars().enumerate().all(|(k, ch)| self.c.get(i + k) == Some(&ch))
+    }
+
+    /// Index of the `\end{name}` closing an already-consumed `\begin{name}`.
+    fn find_end(&self, from: usize, name: &str) -> Option<usize> {
+        let begin = format!("\\begin{{{name}}}");
+        let end = format!("\\end{{{name}}}");
+        let (bl, el) = (begin.chars().count(), end.chars().count());
+        let (mut d, mut i) = (1usize, from);
+        while i < self.c.len() {
+            if self.at_str(i, &end) {
+                d = d.saturating_sub(1);
+                if d == 0 {
+                    return Some(i);
+                }
+                i += el;
+            } else if self.at_str(i, &begin) {
+                d += 1;
+                i += bl;
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
+    fn cell(&mut self, from: usize, to: usize) -> Seq {
+        trim_seq(self.sub(from, to).seq())
+    }
+
+    /// Rows and cells of a LaTeX environment body (`&` between cells, `\\` between rows).
+    fn env_cells(&mut self, from: usize, to: usize) -> Vec<Vec<Seq>> {
+        let mut rows: Vec<Vec<Seq>> = Vec::new();
+        let mut row: Vec<Seq> = Vec::new();
+        let (mut start, mut i, mut envd, mut brace) = (from, from, 0usize, 0usize);
+        while i < to {
+            let ch = self.c.get(i).copied().unwrap_or(' ');
+            if ch == '\\' {
+                match self.c.get(i + 1).copied() {
+                    Some('\\') => {
+                        if envd == 0 && brace == 0 {
+                            row.push(self.cell(start, i));
+                            rows.push(std::mem::take(&mut row));
+                            start = i + 2;
+                        }
+                        i += 2;
+                    }
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        if self.at_str(i, "\\begin") {
+                            envd += 1;
+                            i += 6;
+                        } else if self.at_str(i, "\\end") {
+                            envd = envd.saturating_sub(1);
+                            i += 4;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Some(_) => i += 2,
+                    None => i += 1,
+                }
+                continue;
+            }
+            match ch {
+                '{' => brace += 1,
+                '}' => brace = brace.saturating_sub(1),
+                '&' if envd == 0 && brace == 0 => {
+                    row.push(self.cell(start, i));
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let last = self.cell(start, to);
+        if !row.is_empty() || !last.is_empty() {
+            row.push(last);
+            rows.push(row);
+        }
+        rows
+    }
+
+    /// After `\begin`: a matrix, cases or aligned environment up to its `\end`.
+    fn environment(&mut self, out: &mut Seq) {
+        self.skip_ws();
+        let Some(name) = self.raw_braces() else { return push_text(out, "\\begin") };
+        if name == "array" {
+            self.skip_ws();
+            let _ = self.raw_braces();
+        }
+        let start = self.pos;
+        let end = if self.depth < MAX_DEPTH { self.find_end(start, &name) } else { None };
+        let Some(end) = end else {
+            // Unterminated or too deep: keep the opener visible and carry on.
+            push_text(out, &format!("\\begin{{{name}}}"));
+            return;
+        };
+        let rows = self.env_cells(start, end);
+        self.pos = end + format!("\\end{{{name}}}").chars().count();
+        let base = name.trim_end_matches('*');
+        let flat = |rows: Vec<Vec<Seq>>, sep: &str| -> Vec<Seq> {
+            rows.into_iter()
+                .map(|r| {
+                    let mut o = Seq::new();
+                    for (k, c) in r.into_iter().enumerate() {
+                        if k > 0 && !sep.is_empty() {
+                            push_text(&mut o, sep);
+                        }
+                        for n in c {
+                            push_node(&mut o, n);
+                        }
+                    }
+                    o
+                })
+                .collect()
+        };
+        let delim =
+            |open: &str, close: &str, inner: Node| Node::Delim { open: open.into(), close: close.into(), sep: "|".into(), items: vec![vec![inner]] };
+        let node = match base {
+            "pmatrix" => delim("(", ")", Node::Matrix { rows }),
+            "bmatrix" => delim("[", "]", Node::Matrix { rows }),
+            "Bmatrix" => delim("{", "}", Node::Matrix { rows }),
+            "vmatrix" => delim("|", "|", Node::Matrix { rows }),
+            "Vmatrix" => delim("\u{2016}", "\u{2016}", Node::Matrix { rows }),
+            "matrix" | "smallmatrix" | "array" => Node::Matrix { rows },
+            "cases" => delim("{", "", Node::EqArr { rows: flat(rows, "\u{2003}") }),
+            _ => Node::EqArr { rows: flat(rows, "") },
+        };
+        out.push(node);
+    }
+
+    /// Raw text of a `{...}` group at the cursor (no parsing).
+    fn raw_braces(&mut self) -> Option<String> {
+        if self.peek() != Some('{') {
+            return None;
+        }
+        let m = self.matching(self.pos, '{', '}')?;
+        let t: String = self.c.get(self.pos + 1..m)?.iter().collect();
+        self.pos = m + 1;
+        Some(t)
+    }
+
     fn brace_arg(&mut self) -> Seq {
         if self.depth >= MAX_DEPTH {
             return vec![];
@@ -445,6 +751,16 @@ impl Parser {
     /// A word with meaning (Greek letter, `sqrt`, function, accent, n-ary). Consumes input only
     /// when it returns `Some`.
     fn special(&mut self, w: &str) -> Option<Node> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let r = self.special_inner(w);
+        self.depth -= 1;
+        r
+    }
+
+    fn special_inner(&mut self, w: &str) -> Option<Node> {
         if let Some((_, g)) = GREEK.iter().find(|(n, _)| *n == w) {
             return Some(Node::Text(g.to_string()));
         }
@@ -466,6 +782,12 @@ impl Parser {
             if FUNCS.contains(&w) {
                 let body = self.group()?;
                 return Some(Node::Func { name: w.to_string(), body });
+            }
+            if w == "root" {
+                let deg = self.group()?;
+                self.skip_ws();
+                let body = self.operand(true);
+                return Some(Node::Rad { deg: Some(deg), body });
             }
             if let Some((_, ch)) = ACCENTS.iter().find(|(n, _)| *n == w) {
                 let body = self.group()?;
@@ -503,6 +825,10 @@ impl Parser {
                 }
                 _ => {}
             }
+        }
+        if FUNCS.contains(&w) && matches!(self.peek(), Some('^' | '_')) {
+            // `sin^2 x`, `log_2 x`: keep the name whole so the script attaches to it.
+            return Some(Node::Styled { text: w.to_string(), style: Style::Plain });
         }
         if BARE_FUNCS.contains(&w) && self.depth < MAX_DEPTH {
             // `sin x`, `ln 2`, `cos\theta`: an unparenthesised argument.
@@ -549,6 +875,19 @@ impl Parser {
         }
         self.skip_ws();
         let mut body = self.operand(true);
+        loop {
+            // `sum_(i=1)^n 1/i`: a fraction in the body belongs to the sum.
+            let save = self.pos;
+            self.skip_ws();
+            if self.peek() == Some('/') && seq_depth(&body, MAX_DEPTH) + 1 < MAX_DEPTH {
+                self.pos += 1;
+                let den = self.denominator();
+                body = vec![Node::Frac { num: body, den }];
+            } else {
+                self.pos = save;
+                break;
+            }
+        }
         if matches!(op, '∫' | '∬' | '∭' | '∮') {
             // `int_0^1 x^2 dx`: the differential belongs to the integrand.
             let save = self.pos;
@@ -580,7 +919,7 @@ impl Parser {
                 '(' => depth += 1,
                 ')' => depth = depth.saturating_sub(1),
                 '&' | '@' if depth == 0 => {
-                    row.push(self.sub(start, i).seq());
+                    row.push(trim_seq(self.sub(start, i).seq()));
                     start = i + 1;
                     if ch == '@' {
                         rows.push(std::mem::take(&mut row));
@@ -637,7 +976,12 @@ impl Parser {
     /// The right-hand side of `/`: leading spaces are skipped, `2a` is one term.
     fn denominator(&mut self) -> Seq {
         self.skip_ws();
-        self.operand_ex(true, true)
+        let mut d = self.operand_ex(true, true);
+        if self.peek() == Some('!') && self.at(1) != Some('=') {
+            self.pos += 1;
+            push_text(&mut d, "!");
+        }
+        d
     }
 
     /// One atom: a group (delimiters stripped), a number, a word, a command or a single symbol.
@@ -667,7 +1011,7 @@ impl Parser {
         if ch.is_ascii_digit() || signed {
             let mut s = String::new();
             if signed {
-                s.push(ch);
+                s.push(minus(ch));
                 self.pos += 1;
             }
             while let Some(d) = self.peek() {
@@ -684,7 +1028,7 @@ impl Parser {
         if (ch == '+' || ch == '-') && self.at(1).is_some_and(|c| c.is_alphabetic()) {
             self.pos += 1;
             let mut rest = self.atom(false);
-            let mut out = vec![Node::Text(ch.to_string())];
+            let mut out = vec![Node::Text(minus(ch).to_string())];
             out.append(&mut rest);
             let mut merged = Seq::new();
             for n in out {
@@ -705,7 +1049,7 @@ impl Parser {
             return vec![Node::Text(ch.to_string())];
         }
         self.pos += 1;
-        vec![Node::Text(ch.to_string())]
+        vec![Node::Text(minus(ch).to_string())]
     }
 }
 
@@ -735,6 +1079,14 @@ fn pop_base(out: &mut Seq) -> Seq {
 }
 
 fn attach_script(out: &mut Seq, sup: bool, operand: Seq) {
+    if out.last().is_some_and(|n| node_depth(n, MAX_DEPTH) + 1 >= MAX_DEPTH) {
+        // Scripts on scripts on scripts...: past the depth cap the mark stays literal.
+        push_text(out, if sup { "^" } else { "_" });
+        for n in operand {
+            push_node(out, n);
+        }
+        return;
+    }
     if let Some(Node::Script { sub: s, sup: p, .. }) = out.last_mut() {
         let slot = if sup { p } else { s };
         if slot.is_none() {
@@ -766,6 +1118,9 @@ fn take_numerator(out: &mut Seq) -> Seq {
         Some(Node::Text(t)) => {
             let chars: Vec<char> = t.chars().collect();
             let mut i = chars.len();
+            if chars.last() == Some(&'!') {
+                i -= 1;
+            }
             while i > 0 && chars.get(i - 1).is_some_and(|c| c.is_alphanumeric() || *c == '.') {
                 i -= 1;
             }
@@ -803,7 +1158,7 @@ fn run_atomic(s: &str) -> bool {
 }
 
 fn number(s: &str) -> bool {
-    let t = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let t = s.strip_prefix(['+', '-', '\u{2212}']).unwrap_or(s);
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.') && t.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
@@ -902,7 +1257,9 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
             }
             Node::Script { base, sub, sup } => {
                 let b = lin(base, d);
-                let ba = base_atomic(&b) || matches!(base.as_slice(), [Node::Delim { .. }]);
+                let ba = base_atomic(&b)
+                    || matches!(base.as_slice(), [Node::Delim { .. }])
+                    || matches!(base.as_slice(), [Node::Styled { text, .. }] if FUNCS.contains(&text.as_str()));
                 out.push_str(&paren(b, ba));
                 limits(out, sub, sup, d);
             }
@@ -981,4 +1338,10 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
             }
         }
     }
+}
+
+/// Tree depth for tests (bounded walk).
+#[cfg(test)]
+pub(crate) fn seq_depth_for_tests(s: &[Node]) -> usize {
+    seq_depth(s, 100_000)
 }
