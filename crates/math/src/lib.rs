@@ -1,0 +1,66 @@
+//! DeckCraft equations: the math tree, OMML (Office Math Markup) import and export, a typed
+//! "linear" text format, and the template palette.
+//!
+//! Layer 1, no dependency on the model or fonts: layout lives in `deckcraft-text`.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+#![forbid(unsafe_code)]
+
+mod linear;
+mod omml;
+mod templates;
+mod xml;
+
+pub use linear::{from_linear, to_linear};
+pub use omml::{OMML_NS, from_omml, to_omml};
+pub use templates::{Template, template, templates};
+
+use serde::{Deserialize, Serialize};
+
+/// Maximum nesting depth honoured anywhere in this crate (parsing, printing, layout).
+pub const MAX_DEPTH: usize = 48;
+
+/// A sequence of math nodes.
+pub type Seq = Vec<Node>;
+
+/// One equation (an `m:oMath`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Math {
+    pub body: Seq,
+}
+
+impl Math {
+    pub fn new(body: Seq) -> Self {
+        Math { body }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.body.iter().all(|n| matches!(n, Node::Text(t) if t.is_empty()))
+    }
+}
+
+/// A node of the math tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Node {
+    /// Plain run of characters (letters, digits, operators).
+    Text(String),
+    /// Fraction `num / den`.
+    Frac { num: Seq, den: Seq },
+    /// Radical; `deg` is the optional root degree.
+    Rad { deg: Option<Seq>, body: Seq },
+    /// Sub/superscript on `base`.
+    Script { base: Seq, sub: Option<Seq>, sup: Option<Seq> },
+    /// N-ary operator (sum, product, integral...) with optional limits.
+    Nary { op: char, sub: Option<Seq>, sup: Option<Seq>, body: Seq },
+    /// Delimiters around one or more items separated by `sep`.
+    Delim { open: String, close: String, sep: String, items: Vec<Seq> },
+    /// Matrix: rows of cells.
+    Matrix { rows: Vec<Vec<Seq>> },
+    /// Named function (sin, log...) applied to `body`.
+    Func { name: String, body: Seq },
+    /// Accent mark `ch` (a combining character) over `body`.
+    Accent { ch: char, body: Seq },
+    /// Unknown OMML element, kept verbatim so it survives a round trip.
+    Raw(String),
+}
+
+#[cfg(test)]
+mod tests;
