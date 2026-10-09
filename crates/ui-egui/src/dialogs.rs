@@ -80,7 +80,8 @@ pub fn show(app: &mut SlideApp, ctx: &egui::Context) {
             ui.set_min_width(340.0);
             close = body(app, ui, &mut d);
         });
-    if open && !close && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && (d.id != "equation" || crate::eqdialog::escape_closes(&mut d));
+    if open && !close && !esc {
         app.dialog = Some(d);
     }
 }

@@ -80,6 +80,10 @@ pub struct EqState {
     touched: f64,
     /// True while the mouse button that started in the canvas is held.
     dragging: bool,
+    /// The equation the dialog opened with, to tell whether Escape would lose work.
+    initial: Math,
+    /// Escape was pressed once with unsaved work: the next one discards it.
+    discard_armed: bool,
     /// Where the canvas was drawn last frame: top-left of the equation and points per layout point.
     view: (egui::Pos2, f32),
 }
@@ -103,6 +107,8 @@ impl EqState {
             canvas: None,
             touched: 0.0,
             dragging: false,
+            initial: Math::default(),
+            discard_armed: false,
             view: (pos2(0.0, 0.0), 1.0),
         }
     }
@@ -125,6 +131,7 @@ impl EqState {
                 if let Some(o) = v.get("omml").and_then(Value::as_str) {
                     st.ed = Editor::new(from_omml(o));
                     st.linear = to_linear(st.ed.math());
+                    st.initial = st.ed.math().clone();
                     // Update the very run that was read, even if the caret moves meanwhile.
                     let mut t = loc.clone();
                     for k in ["id", "cell", "paragraph", "run"] {
@@ -152,7 +159,25 @@ impl EqState {
     fn tree_edited(&mut self) {
         self.linear = to_linear(self.ed.math());
         self.error = None;
+        self.discard_armed = false;
     }
+
+    /// True when closing now would lose an edit.
+    fn dirty(&self) -> bool {
+        self.ed.math() != &self.initial
+    }
+}
+
+/// Escape in the Equation dialog: the first press with unsaved work only warns, the second
+/// closes. True when the dialog may close.
+pub fn escape_closes(d: &mut Dialog) -> bool {
+    let Some(st) = d.eq.as_deref_mut() else { return true };
+    if !st.dirty() || st.discard_armed {
+        return true;
+    }
+    st.discard_armed = true;
+    st.error = Some("Press Esc again to discard this equation, or Insert to keep it.".into());
+    false
 }
 
 /// Egui input to editor calls. True when the tree or the caret changed.
@@ -166,6 +191,16 @@ fn handle_input(ui: &Ui, st: &mut EqState) -> bool {
         match ev {
             egui::Event::Text(t) => st.ed.type_str(t),
             egui::Event::Paste(t) => st.ed.type_str(t),
+            egui::Event::Copy => {
+                if let Some(t) = st.ed.selected_linear() {
+                    ui.ctx().copy_text(t);
+                }
+            }
+            egui::Event::Cut => {
+                if let Some(t) = st.ed.cut() {
+                    ui.ctx().copy_text(t);
+                }
+            }
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let nav = match key {
                     Key::ArrowLeft => Some(MKey::Left),
@@ -176,6 +211,9 @@ fn handle_input(ui: &Ui, st: &mut EqState) -> bool {
                     Key::End => Some(MKey::End),
                     Key::Backspace => Some(MKey::Backspace),
                     Key::Delete => Some(MKey::Delete),
+                    Key::Tab => Some(MKey::Tab),
+                    Key::Z if modifiers.command => Some(if modifiers.shift { MKey::Redo } else { MKey::Undo }),
+                    Key::Y if modifiers.command => Some(MKey::Redo),
                     _ => None,
                 };
                 if let Some(k) = nav {
@@ -231,7 +269,7 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
         ui.memory_mut(|m| m.request_focus(id));
     }
     // Keys the editor uses must not move the focus away.
-    let filter = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false };
+    let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
     ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
 
     let (rect, _) = ui.allocate_exact_size(vec2(CANVAS_W, CANVAS_H), Sense::hover());
@@ -622,6 +660,48 @@ mod tests {
         press(&mut h, Key::End);
         press(&mut h, Key::Backspace);
         assert!(st(&h).ed.is_blank());
+    }
+
+    #[test]
+    fn backspace_after_a_fraction_enters_it_and_ctrl_z_undoes() {
+        let mut h = opened();
+        typ(&mut h, "x+a/b");
+        press(&mut h, Key::ArrowRight);
+        press(&mut h, Key::Backspace);
+        assert_eq!(lin(&h), "x+a/b", "the first Backspace only steps inside");
+        press(&mut h, Key::Backspace);
+        assert_eq!(lin(&h), "x+a/");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(lin(&h), "x+a/b", "Ctrl+Z brings the atom back");
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        h.run();
+        assert_eq!(lin(&h), "x+a/");
+    }
+
+    #[test]
+    fn tab_stays_in_the_canvas_and_moves_between_places() {
+        let mut h = opened();
+        typ(&mut h, "a/b");
+        press(&mut h, Key::ArrowUp);
+        press(&mut h, Key::Tab);
+        assert_eq!(st(&h).ed.caret().path, vec![(0, 1)]);
+        typ(&mut h, "c");
+        assert_eq!(lin(&h), "a/cb", "typing after Tab goes to the tree, not the linear field");
+    }
+
+    #[test]
+    fn escape_with_unsaved_work_asks_before_discarding() {
+        let mut h = opened();
+        typ(&mut h, "x^2");
+        press(&mut h, Key::Escape);
+        assert!(h.state().dialog.is_some(), "first Escape only warns");
+        assert!(st(&h).error.is_some());
+        press(&mut h, Key::Escape);
+        assert!(h.state().dialog.is_none(), "second Escape discards");
+        let mut h = opened();
+        press(&mut h, Key::Escape);
+        assert!(h.state().dialog.is_none(), "nothing typed: closes at once");
     }
 
     #[test]

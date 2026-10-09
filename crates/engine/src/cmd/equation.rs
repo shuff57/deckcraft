@@ -762,7 +762,12 @@ mod tests {
         let r = s.execute("equation.type", &json!({"linear": "ab", "input": ["<Shift+Left>"]})).unwrap();
         assert_eq!(r["selection"], json!([1, 2]));
         let r = s.execute("equation.type", &json!({"linear": "a^2", "input": ["<Home>", "<Home>", "<Delete>"]})).unwrap();
-        assert!(r["linear"].as_str().unwrap().trim().is_empty(), "{r}");
+        assert_eq!(r["linear"].as_str().unwrap().replace(' ', ""), "a^2", "Delete steps into the script, not wipes it");
+        // Delete in front of a filled structure steps in; undo and Tab are keys too.
+        let r = s.execute("equation.type", &json!({"linear": "a/b", "input": ["<Home>", "<Home>", "<Delete>"]})).unwrap();
+        assert!(!r["linear"].as_str().unwrap().trim().is_empty(), "{r}");
+        let r = s.execute("equation.type", &json!({"input": ["a/b", "<Tab>", "c", "<Undo>"]})).unwrap();
+        assert_eq!(r["linear"].as_str().unwrap().replace(['(', ')', ' '], ""), "a/b", "{r}");
         // Nothing is inserted: it is a query.
         assert!(s.doc().unwrap().current_slide().unwrap().shapes.len() <= 2);
     }

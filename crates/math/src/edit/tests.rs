@@ -671,7 +671,7 @@ fn hostile_keys_with_undo_never_panic() {
         let r = (seed >> 33) as usize;
         match r % 4 {
             0 => e.type_str(["x", "^", "_", "/", "(", ")", "sqrt", "alpha", "+", "-"][r / 4 % 10]),
-            _ => e.key(keys[r / 4 % keys.len()], r % 7 == 0),
+            _ => e.key(keys[r / 4 % keys.len()], r.is_multiple_of(7)),
         }
         assert!(e.is_valid());
     }

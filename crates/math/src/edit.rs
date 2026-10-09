@@ -1370,9 +1370,7 @@ impl Editor {
     /// lose content).
     fn solid_structure(&self, pos: usize) -> bool {
         let Some((i, false, kids, _)) = self.unit_info(pos) else { return false };
-        kids > 0
-            && self.caret.path.len() < MAX_DEPTH
-            && self.seq().get(i).is_some_and(|n| children(n).iter().any(|k| units(k) > 0))
+        kids > 0 && self.caret.path.len() < MAX_DEPTH && self.seq().get(i).is_some_and(|n| children(n).iter().any(|k| units(k) > 0))
     }
 
     fn delete_forward(&mut self) {
