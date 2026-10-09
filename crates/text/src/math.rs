@@ -574,28 +574,30 @@ impl Lay {
     }
 
     fn frac(&self, num: MathBox, den: MathBox, st: St, sz: f64) -> MathBox {
-        let t = 0.06 * sz;
+        let t = 0.045 * sz;
         let axis = self.axis(sz);
         let display = st == St::Display;
-        let gap_min = if display { 3.0 * t } else { t };
+        // TeX keeps 3 rule widths between the bar and the nearest ink in every style, so a radical
+        // or a nested fraction in a numerator / denominator never touches the bar.
+        let gap_min = if display { 3.0 * t } else { (3.0 * t).max(0.14 * sz) };
         let num_shift = if display { 0.677 } else { 0.394 } * sz;
         let den_shift = if display { 0.686 } else { 0.345 } * sz;
         let up = num_shift.max(axis + t / 2.0 + gap_min + num.desc);
         let down = den_shift.max(den.asc + gap_min + t / 2.0 - axis);
-        let pad = 0.08 * sz;
+        let pad = 0.06 * sz;
         let inner = num.w.max(den.w);
         let (nw, dw) = (num.w, den.w);
         let mut out = MathBox::default();
         out.put(num, pad + (inner - nw) / 2.0, -up);
         out.put(den, pad + (inner - dw) / 2.0, down);
-        out.rule(pad * 0.5, -axis - t / 2.0, pad * 1.5 + inner, -axis + t / 2.0);
+        out.rule(pad, -axis - t / 2.0, pad + inner, -axis + t / 2.0);
         out.w = inner + 2.0 * pad;
         out
     }
 
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
-        let t = 0.06 * sz;
-        let bar_top = body.asc + 0.12 * sz + t;
+        let t = 0.045 * sz;
+        let bar_top = body.asc + 0.1 * sz + t;
         let total = bar_top + body.desc;
         let c = '\u{221A}';
         let face = self.pick(Var::Upright, c);
@@ -627,7 +629,7 @@ impl Lay {
         let bw = body.w;
         let bx = x.max(bar_from);
         out.put(body, bx, 0.0);
-        let end = bx + bw + 0.05 * sz;
+        let end = bx + bw + 0.02 * sz;
         out.rule(bar_from, -bar_top, end, -bar_top + t);
         out.w = end;
         out
@@ -683,7 +685,8 @@ impl Lay {
 
     /// Limits centred over and under a base (display-style big operators, `limLow`/`limUpp`).
     fn limits(&self, base: MathBox, below: Option<MathBox>, above: Option<MathBox>, sz: f64) -> MathBox {
-        let gap = 0.12 * sz;
+        // Big-operator spacing: the limits sit close to the operator's ink.
+        let gap = 0.06 * sz;
         let w = base.w.max(below.as_ref().map(|b| b.w).unwrap_or(0.0)).max(above.as_ref().map(|b| b.w).unwrap_or(0.0));
         let (bw, basc, bdesc) = (base.w, base.asc, base.desc);
         let mut out = MathBox::default();
@@ -709,10 +712,14 @@ impl Lay {
             asc = asc.max(b.asc);
             desc = desc.max(b.desc);
         }
-        // TeX: cover 90.1% of the larger side around the axis.
+        // TeX: cover 90.1% of the larger side around the axis, but fall short of the full height by
+        // at most 5pt (at a 10pt font), so tall content gets delimiters that really enclose it.
         let half = (asc - axis).max(desc + axis).max(0.0);
-        let target = (2.0 * half * 0.901).max(sz);
-        let make = |s: &str| -> Option<MathBox> { s.chars().find(|c| !c.is_whitespace()).map(|c| self.stretch(c, target, sz)) };
+        let target = (2.0 * half * 0.901).max(2.0 * half - 0.5 * sz).max(sz);
+        let make = |s: &str| -> Option<MathBox> {
+            let c = s.chars().find(|c| !c.is_whitespace())?;
+            Some(self.rule_delim(c, target, sz).unwrap_or_else(|| self.stretch(c, target, sz)))
+        };
         let mut parts = vec![];
         if let Some(o) = make(open) {
             parts.push(o);
@@ -736,13 +743,55 @@ impl Lay {
         MathBox::row(parts)
     }
 
+    /// Delimiters drawn as rules (brackets, floors, ceilings, bars): crisp and as tall as asked.
+    fn rule_delim(&self, c: char, target: f64, sz: f64) -> Option<MathBox> {
+        let t = 0.05 * sz;
+        let arm = 0.28 * sz;
+        let pad = 0.06 * sz;
+        let (top, bot) = (-self.axis(sz) - target / 2.0, -self.axis(sz) + target / 2.0);
+        let mut b = MathBox::default();
+        match c {
+            '[' | '\u{230A}' | '\u{2308}' => {
+                b.rule(pad, top, pad + t, bot);
+                if c != '\u{230A}' {
+                    b.rule(pad, top, pad + arm, top + t);
+                }
+                if c != '\u{2308}' {
+                    b.rule(pad, bot - t, pad + arm, bot);
+                }
+                b.w = pad + arm + pad;
+            }
+            ']' | '\u{230B}' | '\u{2309}' => {
+                b.rule(pad + arm - t, top, pad + arm, bot);
+                if c != '\u{230B}' {
+                    b.rule(pad, top, pad + arm, top + t);
+                }
+                if c != '\u{2309}' {
+                    b.rule(pad, bot - t, pad + arm, bot);
+                }
+                b.w = pad + arm + pad;
+            }
+            '|' | '\u{2223}' => {
+                b.rule(pad, top, pad + t, bot);
+                b.w = 2.0 * pad + t;
+            }
+            '\u{2016}' | '\u{2225}' => {
+                b.rule(pad, top, pad + t, bot);
+                b.rule(pad + 2.0 * t, top, pad + 3.0 * t, bot);
+                b.w = 2.0 * pad + 3.0 * t;
+            }
+            _ => return None,
+        }
+        Some(b)
+    }
+
     fn matrix(&self, cells: Vec<Vec<MathBox>>, sz: f64) -> MathBox {
         let axis = self.axis(sz);
         let ncols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
         let mut col_w = vec![0.0f64; ncols];
         let mut row_h: Vec<(f64, f64)> = vec![];
         for r in &cells {
-            let (mut a, mut d) = (0.7 * sz, 0.2 * sz);
+            let (mut a, mut d) = (0.7 * sz, 0.3 * sz);
             for (j, c) in r.iter().enumerate() {
                 if let Some(w) = col_w.get_mut(j) {
                     *w = w.max(c.w);
@@ -954,6 +1003,15 @@ mod tests {
         let one = lay("[a,b]", false);
         assert!(m.asc + m.desc > one.asc + one.desc);
         assert!(m.w > 0.0);
+    }
+
+    #[test]
+    fn tall_brackets_are_rules_that_enclose_the_content() {
+        let small = lay("[x]", false);
+        let big = lay("[a/b]", false);
+        assert!(big.rules() >= small.rules() + 3, "stem and two arms per bracket");
+        let inner = lay("a/b", false);
+        assert!(big.asc + big.desc >= inner.asc + inner.desc);
     }
 
     #[test]
