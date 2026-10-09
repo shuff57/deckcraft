@@ -676,3 +676,14 @@ fn hostile_keys_with_undo_never_panic() {
         assert!(e.is_valid());
     }
 }
+
+#[test]
+fn operators_leave_a_filled_exponent_or_subscript() {
+    assert_eq!(lin(&typed("x^2+y^2=z^2")), "x^2+y^2=z^2");
+    assert_eq!(lin(&typed("b^2-4ac")), "b^2−4ac");
+    assert_eq!(lin(&typed("a_1+a_2")), "a_1+a_2");
+    // An empty exponent keeps a leading minus: x^-1.
+    assert_eq!(lin(&typed("x^-1")), "x^−1");
+    // Limits of a big operator are not scripts: `=` stays in the limit.
+    assert_eq!(typed("sumi=1").caret().path, vec![(0, 0)], "the lower limit keeps the =");
+}

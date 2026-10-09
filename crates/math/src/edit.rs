@@ -708,17 +708,35 @@ impl Editor {
         matches!(parent.get(i)?.bare(), Node::Func { .. }).then_some((i, c))
     }
 
-    /// Typing an operator ends an unparenthesised function argument: `sin x+1` is `sin x`, plus 1.
+    /// The script node whose superscript or subscript the caret is in.
+    fn script_slot_here(&self) -> bool {
+        let Some(&(i, c)) = self.caret.path.last() else { return false };
+        let Some(parent) = self.caret.path.get(..self.caret.path.len() - 1).and_then(|p| seq_at(&self.math.body, p)) else {
+            return false;
+        };
+        c >= 1 && matches!(parent.get(i).map(Node::bare), Some(Node::Script { .. }))
+    }
+
+    /// Typing an operator ends an unparenthesised function argument (`sin x+1` is `sin x`, plus
+    /// 1) and leaves a filled exponent or subscript (`x^2+1` is `x` squared, plus 1).
     fn leave_func_arg(&mut self) {
         for _ in 0..MAX_DEPTH {
-            if self.selection().is_some() || self.func_here().is_none() {
+            if self.selection().is_some() {
                 return;
             }
             let n = self.len_here();
             if n == 0 || self.caret.pos != n {
                 return;
             }
-            self.leave_right();
+            if self.func_here().is_some() {
+                self.leave_right();
+            } else if self.script_slot_here() {
+                if let Some((i, _)) = self.caret.path.pop() {
+                    self.caret.pos = start_of(self.seq(), i) + 1;
+                }
+            } else {
+                return;
+            }
         }
     }
 
