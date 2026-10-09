@@ -71,7 +71,10 @@ pub fn show(app: &mut SlideApp, ctx: &egui::Context) {
         .id(egui::Id::new(("dialog", d.id.clone())))
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -40.0))
+        .anchor(
+            if d.id == "equation" { Align2::CENTER_TOP } else { Align2::CENTER_CENTER },
+            if d.id == "equation" { vec2(0.0, 48.0) } else { vec2(0.0, -40.0) },
+        )
         .open(&mut open)
         .show(ctx, |ui| {
             ui.set_min_width(340.0);

@@ -50,8 +50,9 @@ fn kids(n: &mut Node) -> Vec<(String, &mut Seq)> {
             push(&mut v, "operand", body);
         }
         Node::Delim { items, .. } => {
+            let single = items.len() == 1;
             for (i, s) in items.iter_mut().enumerate() {
-                v.push((format!("item {}", i + 1), s));
+                v.push((if single { String::new() } else { format!("item {}", i + 1) }, s));
             }
         }
         Node::Matrix { rows } => {
@@ -91,6 +92,20 @@ fn leaf_text(n: &Node) -> Option<&String> {
     }
 }
 
+/// What a non-leaf node is called when a slot is described relative to it.
+fn kind_name(n: &Node) -> &'static str {
+    match n.bare() {
+        Node::Frac { .. } => "fraction",
+        Node::Rad { .. } => "root",
+        Node::Script { .. } | Node::PreScript { .. } => "script",
+        Node::Nary { .. } => "operator",
+        Node::Delim { .. } => "brackets",
+        Node::Matrix { .. } => "matrix",
+        Node::Func { .. } => "function",
+        _ => "structure",
+    }
+}
+
 /// Visit the text leaves of `seq` in reading order. `f(label, seq, index_in_seq)` returns true to
 /// stop; it may edit `seq` (the walk stops right after, so the change is safe).
 fn visit(seq: &mut Seq, label: &str, depth: usize, f: &mut dyn FnMut(&str, &mut Seq, usize) -> bool) -> bool {
@@ -100,12 +115,25 @@ fn visit(seq: &mut Seq, label: &str, depth: usize, f: &mut dyn FnMut(&str, &mut 
     let mut i = 0;
     while i < seq.len() {
         if seq.get(i).is_some_and(|n| leaf_text(n).is_some()) {
-            if f(label, seq, i) {
+            // A blank that follows a structure is named after it ("after fraction").
+            let after = i.checked_sub(1).and_then(|p| seq.get(p)).filter(|n| leaf_text(n).is_none()).map(kind_name);
+            let name = match after {
+                Some(k) => format!("{label} after {k}"),
+                None => label.to_string(),
+            };
+            if f(&name, seq, i) {
                 return true;
             }
         } else if let Some(node) = seq.get_mut(i) {
             for (l, child) in kids(node) {
-                if visit(child, &l, depth + 1, f) {
+                let path = if l.is_empty() {
+                    label.to_string()
+                } else if label == "expression" {
+                    l
+                } else {
+                    format!("{label} \u{203A} {l}")
+                };
+                if visit(child, &path, depth + 1, f) {
                     return true;
                 }
             }
@@ -128,6 +156,93 @@ pub fn slots(m: &mut Math) -> Vec<Slot> {
         }
         false
     });
+    // Equal labels get a running number so each field maps back to one place in the equation.
+    let labels: Vec<String> = out.iter().map(|s| s.label.clone()).collect();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in &mut out {
+        if labels.iter().filter(|l| **l == s.label).count() > 1 {
+            let k = seen.entry(s.label.clone()).or_insert(0);
+            *k += 1;
+            s.label = format!("{} ({})", s.label, k);
+        }
+    }
+    out
+}
+
+/// Give every empty child sequence of the tree one blank slot (`Node::Text("")`), so a parsed
+/// `b^` or `a/` shows the field still to fill.
+fn normalize(seq: &mut Seq, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if seq.is_empty() && depth > 0 {
+        seq.push(Node::Text(String::new()));
+    }
+    for node in seq.iter_mut() {
+        if leaf_text(node).is_none() {
+            for (_, child) in kids(node) {
+                normalize(child, depth + 1);
+            }
+        }
+    }
+}
+
+/// Replace the leaf of slot `n` by the structure typed into it. Text that holds a structure
+/// trigger (`^`, `_`, `/`, `sqrt`) is parsed as linear text: `b^2` becomes b with an exponent
+/// 2, `a/` a fraction with an empty denominator. Returns the slot that should get the keyboard
+/// next, or `None` when the text is plain and was just stored.
+pub fn set_slot_parsed(m: &mut Math, n: usize, text: &str) -> Option<usize> {
+    let structural = text.contains(['^', '_', '/']) || text.contains("sqrt");
+    let parsed = if structural { deckcraft_math::from_linear(text) } else { Math::default() };
+    let mut nodes = parsed.body;
+    if !structural || nodes.iter().all(|x| leaf_text(x).is_some()) {
+        set_slot(m, n, text);
+        return None;
+    }
+    normalize(&mut nodes, 0);
+    let trailing = nodes.last().is_some_and(|x| leaf_text(x).is_none());
+    if trailing {
+        nodes.push(Node::Text(String::new()));
+    }
+    let before = slots(m).len();
+    let mut k = 0;
+    walk(m, &mut |_, seq, i| {
+        if k != n {
+            k += 1;
+            return false;
+        }
+        seq.splice(i..=i, std::mem::take(&mut nodes));
+        true
+    });
+    let after = slots(m);
+    let added = after.len().saturating_sub(before);
+    // Last slot of the typed structure; the trailing blank is only reached with Right / Tab.
+    let end = (n + added).saturating_sub(usize::from(trailing));
+    let target = after.iter().enumerate().skip(n).take(end + 1 - n).find(|(_, s)| s.text.is_empty()).map(|(i, _)| i).unwrap_or(end);
+    Some(target)
+}
+
+/// The tree for the live preview: every blank that is the only content of its place shows as a
+/// small empty box, so you can see where structure is still missing.
+pub fn with_placeholders(m: &Math) -> Math {
+    fn fill(seq: &mut Seq, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        if depth > 0 && seq.len() == 1 && seq.first().and_then(leaf_text).is_some_and(|t| t.is_empty()) {
+            *seq = vec![Node::Text("\u{25A1}".into())];
+            return;
+        }
+        for node in seq.iter_mut() {
+            if leaf_text(node).is_none() {
+                for (_, child) in kids(node) {
+                    fill(child, depth + 1);
+                }
+            }
+        }
+    }
+    let mut out = m.clone();
+    fill(&mut out.body, 0);
     out
 }
 
@@ -179,14 +294,51 @@ pub fn insert_template(m: &mut Math, focus: Option<usize>, t: &Math) -> usize {
             k += 1;
             return false;
         }
-        let kept = seq.get(i).and_then(leaf_text).filter(|s| !s.is_empty()).map(|s| Node::Text(s.clone()));
-        let mut new: Vec<Node> = kept.into_iter().collect();
-        new.extend(t.body.iter().cloned());
+        let kept = seq.get(i).and_then(leaf_text).filter(|s| !s.is_empty()).cloned();
+        let mut new: Vec<Node> = vec![];
+        let mut tpl: Vec<Node> = t.body.clone();
+        // A script or accent wraps the last thing typed: "b" then Superscript is b with an
+        // exponent, not "b" followed by an empty base.
+        let wraps = kept.is_some()
+            && tpl.len() == 1
+            && tpl.first().is_some_and(|n| matches!(n, Node::Script { .. } | Node::Accent { .. } | Node::Bar { .. } | Node::GroupChr { .. }));
+        match kept {
+            Some(text) if wraps => {
+                let (head, token) = split_last_token(&text);
+                if !head.is_empty() {
+                    new.push(Node::Text(head));
+                }
+                if let Some(n) = tpl.first_mut() {
+                    match n {
+                        Node::Script { base: b, .. } => *b = vec![Node::Text(token)],
+                        Node::Accent { body: b, .. } | Node::Bar { body: b, .. } | Node::GroupChr { body: b, .. } => *b = vec![Node::Text(token)],
+                        _ => {}
+                    }
+                }
+            }
+            Some(text) => new.push(Node::Text(text)),
+            None => {}
+        }
+        new.extend(tpl);
         new.push(Node::Text(String::new()));
         seq.splice(i..=i, new);
         true
     });
     first_blank(m, target)
+}
+
+/// Split typed text into what stays in front and the last operand: a trailing number, else the
+/// last character.
+fn split_last_token(text: &str) -> (String, String) {
+    let chars: Vec<char> = text.chars().collect();
+    let numeric = |c: char| c.is_ascii_digit() || c == '.';
+    let mut start = chars.len().saturating_sub(1);
+    if chars.last().is_some_and(|c| numeric(*c)) {
+        while start > 0 && chars.get(start - 1).is_some_and(|c| numeric(*c)) {
+            start -= 1;
+        }
+    }
+    (chars.iter().take(start).collect(), chars.iter().skip(start).collect())
 }
 
 /// The first empty slot at or after `from` (else the last slot, else 0).
@@ -233,7 +385,7 @@ mod tests {
         let mut m = blank();
         let focus = insert_template(&mut m, None, &t("frac"));
         let s = slots(&mut m);
-        assert_eq!(s.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["numerator", "denominator", "expression"]);
+        assert_eq!(s.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["numerator", "denominator", "expression after fraction"]);
         assert_eq!(focus, 0, "focus lands in the numerator");
         assert!(s.iter().all(|x| x.text.is_empty()));
     }
@@ -256,7 +408,7 @@ mod tests {
         // Put a square root in the denominator.
         let f = insert_template(&mut m, Some(1), &t("sqrt"));
         let s = slots(&mut m);
-        assert_eq!(s.get(f).map(|x| x.label.as_str()), Some("radicand"));
+        assert!(s.get(f).is_some_and(|x| x.label.ends_with("radicand")), "{s:?}");
         set_slot(&mut m, f, "y");
         let lin = to_linear(&m);
         assert!(lin.contains('x') && lin.contains('y') && lin.contains('√'), "{lin}");
@@ -320,5 +472,67 @@ mod tests {
         let mut m = Math::new(vec![node]);
         // Slots beyond the depth bound are simply not offered; no panic, no overflow.
         assert!(slots(&mut m).len() <= 1);
+    }
+
+    #[test]
+    fn superscript_wraps_the_text_before_it() {
+        let mut m = from_linear("2b");
+        let f = insert_template(&mut m, Some(0), &t("sup"));
+        let s = slots(&mut m);
+        assert_eq!(s.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["2", "b", "", ""]);
+        assert_eq!(s.get(f).map(|x| x.label.as_str()), Some("superscript"));
+        // A trailing number stays together.
+        let mut m = from_linear("x12");
+        insert_template(&mut m, Some(0), &t("sub"));
+        assert_eq!(slots(&mut m).iter().map(|x| x.text.as_str()).take(2).collect::<Vec<_>>(), ["x", "12"]);
+    }
+
+    #[test]
+    fn typing_a_caret_in_a_slot_builds_the_script() {
+        let mut m = blank();
+        assert_eq!(set_slot_parsed(&mut m, 0, "b"), None);
+        let f = set_slot_parsed(&mut m, 0, "b^");
+        let s = slots(&mut m);
+        assert_eq!(f.and_then(|f| s.get(f)).map(|x| x.label.as_str()), Some("superscript"), "{s:?}");
+        let f = set_slot_parsed(&mut m, f.unwrap_or(0), "2").or(f);
+        assert_eq!(to_linear(&m).replace(' ', ""), "b^2");
+        assert!(f.is_some());
+    }
+
+    #[test]
+    fn typing_slash_and_sqrt_in_a_slot() {
+        let mut m = blank();
+        let f = set_slot_parsed(&mut m, 0, "a/");
+        let s = slots(&mut m);
+        assert_eq!(f.and_then(|f| s.get(f)).map(|x| x.label.as_str()), Some("denominator"));
+        let mut m = blank();
+        let f = set_slot_parsed(&mut m, 0, "-b+sqrt");
+        let s = slots(&mut m);
+        assert_eq!(f.and_then(|f| s.get(f)).map(|x| x.label.as_str()), Some("radicand"));
+        assert!(to_linear(&m).contains('√'));
+    }
+
+    #[test]
+    fn equal_labels_are_numbered_and_blanks_after_a_structure_are_named() {
+        let mut m = blank();
+        insert_template(&mut m, None, &t("frac"));
+        insert_template(&mut m, Some(0), &t("frac"));
+        let s = slots(&mut m);
+        let mut l: Vec<&str> = s.iter().map(|x| x.label.as_str()).collect();
+        let n = l.len();
+        l.sort();
+        l.dedup();
+        assert_eq!(l.len(), n, "{s:?}");
+        assert!(s.iter().any(|x| x.label.contains("after fraction")));
+    }
+
+    #[test]
+    fn preview_shows_empty_boxes_inside_structures_only() {
+        let mut m = blank();
+        insert_template(&mut m, None, &t("frac"));
+        let p = with_placeholders(&m);
+        assert_eq!(to_linear(&p).matches('\u{25A1}').count(), 2, "{}", to_linear(&p));
+        // The editing tree itself is untouched.
+        assert!(slots(&mut m).iter().all(|x| x.text.is_empty()));
     }
 }

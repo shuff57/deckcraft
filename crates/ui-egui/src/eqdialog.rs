@@ -134,7 +134,8 @@ fn render_preview(omml: &str) -> Option<deckcraft_render::Image> {
 }
 
 fn preview(ui: &mut Ui, st: &mut EqState) {
-    let omml = to_omml(&st.math);
+    // Blanks inside structures show as empty boxes.
+    let omml = to_omml(&eqedit::with_placeholders(&st.math));
     if st.preview.as_ref().is_none_or(|(o, _)| *o != omml) {
         let tex = if st.is_blank() {
             None
@@ -170,6 +171,34 @@ fn preview(ui: &mut Ui, st: &mut EqState) {
     });
 }
 
+/// The short face of a structure's palette button.
+fn glyph(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "frac" => "a/b",
+        "sup" => "x^n",
+        "sub" => "x_n",
+        "subsup" => "x_n^m",
+        "sqrt" => "\u{221A}",
+        "root" => "n\u{221A}",
+        "sum" => "\u{2211}",
+        "prod" => "\u{220F}",
+        "int" => "\u{222B}",
+        "intlim" => "\u{222B}ab",
+        "paren" => "( )",
+        "bracket" => "[ ]",
+        "brace" => "{ }",
+        "abs" => "| |",
+        "matrix2" => "2\u{00D7}2",
+        "matrix3" => "3\u{00D7}3",
+        "sin" | "cos" | "tan" | "log" | "ln" | "lim" => return None,
+        "cases" => "{ cases",
+        "overline" => "over",
+        "underline" => "under",
+        "overbrace" => "brace",
+        _ => return None,
+    })
+}
+
 fn palette(ui: &mut Ui, st: &mut EqState) {
     ui.horizontal(|ui| {
         for (tab, name) in [(Tab::Structures, "Structures"), (Tab::Greek, "Greek"), (Tab::Operators, "Operators")] {
@@ -180,14 +209,23 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
     });
     let mut chosen_symbol: Option<String> = None;
     let mut chosen_template: Option<Math> = None;
-    egui::ScrollArea::vertical().id_salt("eq-palette").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| match st.tab {
+    match st.tab {
         Tab::Structures => {
+            // Every group at once, compact buttons in one flow; the full name is the tooltip.
             let all = templates();
             for g in ["Fractions", "Scripts", "Radicals", "Large operators", "Brackets", "Matrices", "Functions", "Accents"] {
-                ui.label(egui::RichText::new(g).font(theme::bold(11.0)));
                 ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        vec2(92.0, 24.0),
+                        egui::Label::new(egui::RichText::new(g).font(theme::bold(11.0)).color(Tokens::get(ui.ctx()).text_dim)),
+                    );
                     for tpl in all.iter().filter(|t| t.group == g) {
-                        let b = ui.add(egui::Button::new(tpl.label).min_size(vec2(24.0, 24.0))).on_hover_text(to_linear(&tpl.math));
+                        let text = egui::RichText::new(glyph(tpl.id).unwrap_or(tpl.label)).size(15.0);
+                        let b = ui.add(egui::Button::new(text).min_size(vec2(30.0, 24.0))).on_hover_text(format!(
+                            "{}  ({})",
+                            tpl.label,
+                            to_linear(&tpl.math)
+                        ));
                         if b.clicked() {
                             chosen_template = Some(tpl.math.clone());
                         }
@@ -207,7 +245,7 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
                 });
             }
         }
-    });
+    }
     if let Some(tpl) = chosen_template {
         let f = eqedit::insert_template(&mut st.math, st.focus, &tpl);
         st.focus = Some(f);
@@ -231,23 +269,41 @@ fn keep_tab(ui: &Ui, id: egui::Id) {
 
 fn slot_fields(ui: &mut Ui, st: &mut EqState) {
     let all = eqedit::slots(&mut st.math);
-    if all.is_empty() {
+    // A blank equation has nothing to map yet; the linear field is where typing starts.
+    if all.is_empty() || st.is_blank() && all.len() == 1 {
         return;
     }
     let t = Tokens::get(ui.ctx());
+    let count = all.len().min(MAX_SLOT_FIELDS);
     let mut edited: Vec<(usize, String)> = vec![];
-    egui::ScrollArea::vertical().id_salt("eq-slots").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+    let mut hop: Option<usize> = None;
+    egui::ScrollArea::vertical().id_salt("eq-slots").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
         for (i, slot) in all.iter().enumerate().take(MAX_SLOT_FIELDS) {
             let mut text = slot.text.clone();
             ui.horizontal(|ui| {
                 let hot = st.focus == Some(i);
                 let label = egui::RichText::new(&slot.label).color(if hot { t.accent } else { t.text_dim });
-                ui.add_sized(vec2(110.0, 20.0), egui::Label::new(label));
+                ui.add_sized(vec2(170.0, 20.0), egui::Label::new(label).truncate());
                 let id = egui::Id::new(("eq-slot", i));
-                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(400.0).font(theme::font(14.0)));
+                // Right at the end of a field (Left at the start) steps out into the next
+                // (previous) slot, so a structure is left without reaching for Tab.
+                if st.focus == Some(i) && !st.in_linear && ui.memory(|m| m.has_focus(id)) {
+                    let pos = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index);
+                    let len = text.chars().count();
+                    if pos == Some(egui::text::CharIndex(len)) && ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                        hop = eqedit::next_slot(Some(i), count, false).filter(|n| *n > i);
+                    } else if pos == Some(egui::text::CharIndex(0)) && ui.input_mut(|inp| inp.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                        hop = i.checked_sub(1);
+                    }
+                }
+                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(340.0).font(theme::font(14.0)));
                 keep_tab(ui, id);
                 if st.want_focus == Some(i) {
                     r.request_focus();
+                    // Land the caret after the text, ready to type.
+                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
+                    state.store(ui.ctx(), id);
                 }
                 if r.has_focus() {
                     st.focus = Some(i);
@@ -259,10 +315,17 @@ fn slot_fields(ui: &mut Ui, st: &mut EqState) {
             });
         }
     });
-    st.want_focus = None;
+    st.want_focus = hop;
     for (i, text) in edited {
-        eqedit::set_slot(&mut st.math, i, &text);
+        // Typing ^ _ / or sqrt builds the structure in place and moves on to its first blank.
+        if let Some(next) = eqedit::set_slot_parsed(&mut st.math, i, &text) {
+            st.focus = Some(next);
+            st.want_focus = Some(next);
+        }
         st.tree_edited();
+    }
+    if let Some(h) = hop {
+        st.focus = Some(h);
     }
 }
 
@@ -392,9 +455,9 @@ mod tests {
         let mut h = harness_sized(a, vec2(900.0, 640.0));
         h.run();
         h.run();
-        h.get_by_label("Square root").click_accesskit();
+        h.get_by_label("\u{221A}").click_accesskit();
         h.run();
-        for label in ["Fraction", "Insert", "Cancel"] {
+        for label in ["a/b", "Insert", "Cancel"] {
             let r = h.get_by_label(label).rect();
             assert!(r.min.y >= 0.0 && r.max.y <= 640.0, "{label} off screen: {r:?}");
         }
@@ -408,7 +471,7 @@ mod tests {
         let mut h = harness(a);
         h.run();
         h.run();
-        h.get_by_label("Fraction").click_accesskit();
+        h.get_by_label("a/b").click_accesskit();
         h.run();
         // The numerator has the keyboard: type, Tab to the denominator, type.
         h.event(egui::Event::Text("a".into()));
@@ -490,5 +553,40 @@ mod tests {
         h.run();
         assert!(h.state().dialog.is_some());
         assert_eq!(shape_count(h.state()), before);
+    }
+
+    #[test]
+    fn typing_a_caret_in_a_slot_builds_the_exponent_and_superscript_wraps_the_base() {
+        let mut a = app();
+        open(&mut a, Value::Null);
+        let mut h = harness(a);
+        h.run();
+        h.run();
+        // Linear field: "b", then the Superscript button wraps it instead of adding a new base.
+        h.event(egui::Event::Text("b".into()));
+        h.run();
+        h.get_by_label("x^n").click_accesskit();
+        h.run();
+        h.run();
+        h.event(egui::Event::Text("2".into()));
+        h.run();
+        let lin = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).map(|e| e.linear.replace(' ', ""));
+        assert_eq!(lin.as_deref(), Some("b^2"));
+
+        // Slots: typing "c^" in a fresh slot builds the script and puts the caret in the exponent.
+        let mut a = app();
+        open(&mut a, Value::Null);
+        let mut h = harness(a);
+        h.run();
+        h.run();
+        h.get_by_label("a/b").click_accesskit();
+        h.run();
+        h.event(egui::Event::Text("c^".into()));
+        h.run();
+        h.run();
+        h.event(egui::Event::Text("3".into()));
+        h.run();
+        let lin = h.state().dialog.as_ref().and_then(|d| d.eq.as_ref()).map(|e| e.linear.replace(' ', ""));
+        assert!(lin.as_deref().is_some_and(|l| l.contains("c^3")), "{lin:?}");
     }
 }
