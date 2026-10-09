@@ -430,7 +430,7 @@ impl Lay {
     /// own minus sign, so rules match the text.
     fn hbar(&self, sz: f64) -> f64 {
         let em = self.ink_em('\u{2212}').map(|(_, h)| h).unwrap_or(RULE);
-        em.clamp(0.03, 0.075) * sz
+        em.clamp(0.048, 0.075) * sz
     }
 
     /// Weight of vertical strokes (brackets, bars): the stem of the font's own `|`.
@@ -690,7 +690,7 @@ impl Lay {
         let display = st == St::Display;
         // TeX keeps 3 rule widths between the bar and the nearest ink in every style, so a radical
         // or a nested fraction in a numerator / denominator never touches the bar.
-        let gap_min = if display { (3.5 * t).max(0.2 * sz) } else { (3.5 * t).max(0.16 * sz) };
+        let gap_min = if display { (3.5 * t).max(0.2 * sz) } else { (4.0 * t).max(0.24 * sz) };
         let num_shift = if display { 0.677 } else { 0.394 } * sz;
         let den_shift = if display { 0.686 } else { 0.345 } * sz;
         let up = num_shift.max(axis + t / 2.0 + gap_min + num.desc);
@@ -709,7 +709,7 @@ impl Lay {
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = self.hbar(sz);
         // TeX clearance under the bar, so nested bars stay visibly apart.
-        let bar_top = body.asc + 0.22 * sz + t;
+        let bar_top = body.asc + 0.27 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
@@ -719,12 +719,12 @@ impl Lay {
         let top = -bar_top;
         let left = 0.04 * sz + t;
         // The check mark grows with the root: its down stroke is about half the total height.
-        let tall = (0.62 * total).max(0.6 * sz).min(total * 0.8);
+        let tall = (0.7 * total).max(0.65 * sz).min(total * 0.85);
         let hook_y = bottom - tall;
         let c0 = (pre + left, hook_y + 0.05 * sz);
         let c1 = (c0.0 + 0.09 * sz, hook_y);
         let c2 = (c1.0 + 0.1 * sz + 0.16 * tall, bottom - t / 2.0);
-        let dxu = 0.2 * sz + 0.2 * (total - tall).clamp(0.0, 3.0 * sz);
+        let dxu = 0.26 * sz + 0.2 * (total - tall).clamp(0.0, 3.0 * sz);
         let c3 = (c2.0 + dxu, top + t / 2.0);
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
@@ -735,7 +735,7 @@ impl Lay {
         let mut sign = BezPath::new();
         add_segment(&mut sign, c0, c1, t * 0.9, true);
         add_segment(&mut sign, c1, c2, heavy, false);
-        add_segment(&mut sign, c2, c3, t, true);
+        add_segment(&mut sign, c2, c3, t * 1.25, true);
         add_segment(&mut sign, (c3.0 - t * 0.3, c3.1), (end, c3.1), t, false);
         let mut out = MathBox::default();
         out.path(sign);
@@ -827,30 +827,16 @@ impl Lay {
         let w;
         match c {
             '\u{2211}' => {
-                w = 0.92 * h;
-                let tb = (self.hbar(sz) * 1.8).min(0.062 * h);
-                let (ts, hz) = (tb, 0.12 * h);
-                let m = 0.6 * w;
-                let slope = (m - hz) / (h / 2.0);
-                let xa = |y: f64| slope * y + hz;
+                // Thin bars with small serifs, a thin upper diagonal and a heavy lower one.
+                w = 0.86 * h;
+                let tb = (self.hbar(sz) * 1.3).min(0.06 * h);
                 let at = |x: f64, y: f64| (pad + x, top + y);
-                let pts = [
-                    at(0.0, 0.0),
-                    at(w, 0.0),
-                    at(w, 0.17 * h),
-                    at(w - ts, 0.17 * h),
-                    at(w - ts, tb),
-                    at(xa(tb), tb),
-                    at(m, h / 2.0),
-                    at(xa(tb), h - tb),
-                    at(w - ts, h - tb),
-                    at(w - ts, 0.83 * h),
-                    at(w, 0.83 * h),
-                    at(w, h),
-                    at(0.0, h),
-                    at(m - hz, h / 2.0),
-                ];
-                add_poly(&mut p, &pts);
+                let (sw, sh) = (0.06 * h, 0.15 * h);
+                add_poly(&mut p, &[at(0.0, 0.0), at(w, 0.0), at(w, sh), at(w - sw, sh), at(w - sw, tb), at(0.0, tb)]);
+                add_poly(&mut p, &[at(0.0, h), at(w, h), at(w, h - sh), at(w - sw, h - sh), at(w - sw, h - tb), at(0.0, h - tb)]);
+                let m = (0.56 * w, h / 2.0);
+                add_segment(&mut p, at(0.05 * w, tb * 0.5), at(m.0, m.1), 0.04 * h, true);
+                add_segment(&mut p, at(m.0, m.1), at(0.1 * w, h - tb * 0.5), 0.085 * h, true);
             }
             '\u{220F}' => {
                 w = 0.9 * h;
@@ -890,7 +876,7 @@ impl Lay {
                 // stem of `|` the weight; taller shapes only deepen the belly slowly.
                 let (gw, gh) = self.ink_em('(').unwrap_or((0.2, 0.9));
                 let grow = (target / (gh * sz).max(1e-6) - 1.0).clamp(0.0, 4.0);
-                let thick = self.stem(sz) * 1.7;
+                let thick = self.stem(sz) * 2.1;
                 let tip = (thick * 0.25).max(0.4);
                 let bulge = ((gw * sz - tip).max(0.09 * sz) * (1.25 + 0.15 * grow)).min(0.34 * sz);
                 let wid = bulge + tip;
@@ -947,6 +933,8 @@ impl Lay {
         let half = (asc - axis).max(desc + axis).max(0.0);
         // Brackets enclose their content: as tall as it, plus a hair of overshoot.
         let target = (2.0 * half + 0.05 * sz).max(sz);
+        // Drawn (stretched) delimiters overshoot the content a little, like extensible ones.
+        let big = target + 0.16 * sz;
         let make = |s: &str| -> Option<MathBox> {
             let c = s.chars().find(|c| !c.is_whitespace())?;
             // Around ordinary text a bracket is the font's own glyph, so it matches the text.
@@ -956,7 +944,7 @@ impl Lay {
             {
                 return Some(self.stretch(c, target, sz));
             }
-            Some(self.rule_delim(c, target, sz).or_else(|| self.path_delim(c, target, sz)).unwrap_or_else(|| self.stretch(c, target, sz)))
+            Some(self.rule_delim(c, big, sz).or_else(|| self.path_delim(c, big, sz)).unwrap_or_else(|| self.stretch(c, big, sz)))
         };
         let mut parts = vec![MathBox::space(0.04 * sz)];
         if let Some(o) = make(open) {
