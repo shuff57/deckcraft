@@ -10,6 +10,8 @@ pub mod canvas;
 pub mod control;
 pub mod credits;
 pub mod dialogs;
+pub mod eqdialog;
+pub mod eqedit;
 pub mod fillui;
 pub mod icons;
 pub mod media;
