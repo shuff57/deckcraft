@@ -65,6 +65,20 @@ fn math_span(p: &Paragraph, at: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// The span `(start, end)` of the `Math` run that ends at (`forward` false) or starts at
+/// (`forward` true) offset `at`: word motion treats an equation as a word of its own.
+fn math_adjacent(p: &Paragraph, at: usize, forward: bool) -> Option<(usize, usize)> {
+    let mut pos = 0;
+    for r in &p.runs {
+        let len = r.char_len();
+        if matches!(r.kind, RunKind::Math { .. }) && len > 0 && ((forward && pos == at) || (!forward && pos + len == at)) {
+            return Some((pos, pos + len));
+        }
+        pos += len;
+    }
+    None
+}
+
 /// Move `at` out of an equation: to its start (`forward` false) or its end (`forward` true).
 fn snap_math(body: &TextBody, p: Pos, forward: bool) -> Pos {
     match body.paragraphs.get(p.0).and_then(|para| math_span(para, p.1)) {
@@ -335,6 +349,10 @@ pub fn word_at(body: &TextBody, pos: Pos) -> (Pos, Pos) {
 pub fn word_move(body: &TextBody, pos: Pos, forward: bool) -> Pos {
     let (pi, ch) = clamp(body, pos);
     let t: Vec<char> = body.paragraphs.get(pi).map(|p| p.text().chars().collect()).unwrap_or_default();
+    // Word motion starting next to an equation steps over exactly that equation.
+    if let Some(span) = body.paragraphs.get(pi).and_then(|p| math_adjacent(p, ch, forward)) {
+        return (pi, if forward { span.1 } else { span.0 });
+    }
     if forward {
         if ch >= t.len() {
             return if pi + 1 < body.paragraphs.len() { (pi + 1, 0) } else { (pi, ch) };
@@ -586,5 +604,23 @@ mod tests {
         let m = f.paragraphs[0].runs.iter().find(|r| matches!(r.kind, RunKind::Math { .. }));
         assert!(m.is_some_and(|r| r.text == "x=1/2" && r.props.bold == Some(true)));
         assert_eq!(f.text(), "abx=1/2cd");
+    }
+
+    #[test]
+    fn empty_math_run_can_be_deleted() {
+        let mut b = body("ab");
+        if let Some(p) = b.paragraphs.get_mut(0) {
+            p.runs.push(Run { text: String::new(), props: RunProps::default(), kind: RunKind::Math { omml: "<m:oMath/>".into() } });
+        }
+        assert_eq!(b.paragraphs[0].char_len(), 3);
+        delete(&mut b, (0, 0), (0, 3));
+        assert!(b.paragraphs[0].runs.is_empty());
+    }
+
+    #[test]
+    fn word_move_steps_over_adjacent_equation() {
+        let b = with_math();
+        assert_eq!(word_move(&b, (0, 7), false), (0, 2));
+        assert_eq!(word_move(&b, (0, 2), true), (0, 7));
     }
 }

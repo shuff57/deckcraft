@@ -12,7 +12,9 @@ use crate::{EngineError, Result, Session};
 /// Largest OMML document accepted from a parameter.
 const MAX_OMML: usize = 1 << 20;
 /// Largest linear text accepted from a parameter.
-const MAX_LINEAR: usize = 1 << 18;
+const MAX_LINEAR: usize = 1 << 15;
+/// Largest `tree` (as JSON text) returned inline; a bigger one is left out (`treeOmitted`).
+const MAX_TREE_JSON: usize = 1 << 20;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -150,8 +152,7 @@ fn math_param(cmd: &str, p: &Value) -> Result<Math> {
 /// character width in the text).
 fn payload(m: &Math) -> (String, String) {
     let omml = deckcraft_math::to_omml(m);
-    let linear = deckcraft_math::to_linear(&deckcraft_math::from_omml(&omml));
-    let linear = if linear.trim().is_empty() { "\u{25A1}".to_string() } else { linear };
+    let linear = deckcraft_math::run_text(&deckcraft_math::from_omml(&omml));
     (omml, linear)
 }
 
@@ -271,12 +272,20 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn describe(m: &Math) -> Value {
-    json!({
+    // The tree is far larger than its source; a huge one is withheld so a client never gets
+    // a response of hundreds of megabytes.
+    let tree = serde_json::to_string(m).ok().filter(|t| t.len() <= MAX_TREE_JSON).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let omitted = tree.is_none();
+    let mut v = json!({
         "omml": deckcraft_math::to_omml(m),
         "linear": deckcraft_math::to_linear(m),
         "display": m.para,
-        "tree": serde_json::to_value(m).unwrap_or(Value::Null),
-    })
+        "tree": tree.unwrap_or(Value::Null),
+    });
+    if let (true, Some(o)) = (omitted, v.as_object_mut()) {
+        o.insert("treeOmitted".into(), json!(true));
+    }
+    v
 }
 
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
@@ -581,5 +590,38 @@ mod tests {
         assert!(sh.text.unwrap().paragraphs[0].runs.iter().all(|r| r.kind == deckcraft_model::text::RunKind::Text), "{n}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(matches!(math_run(&s, id).kind, deckcraft_model::text::RunKind::Math { .. }));
+    }
+
+    #[test]
+    fn run_text_is_one_line() {
+        let mut s = session();
+        let r = s.execute("insert.equation", &json!({"linear": "a\nb\r\nc\td"})).unwrap();
+        let id = r["id"].as_u64().unwrap();
+        let t = math_run(&s, id).text;
+        assert!(!t.chars().any(char::is_control), "{t:?}");
+        assert_eq!(s.doc().unwrap().shape(deckcraft_model::ShapeId(id as u32)).unwrap().text.as_ref().unwrap().paragraphs.len(), 1);
+    }
+
+    #[test]
+    fn huge_results_are_bounded() {
+        let mut s = session();
+        let big = "a_".repeat(super::MAX_LINEAR / 2);
+        let r = s.execute("equation.fromLinear", &json!({"linear": big})).unwrap();
+        assert!(serde_json::to_string(&r).unwrap().len() < 8 << 20);
+        assert!(s.execute("equation.fromLinear", &json!({"linear": "a".repeat(super::MAX_LINEAR + 1)})).is_err());
+    }
+
+    #[test]
+    fn word_delete_next_to_text_takes_only_the_equation() {
+        let mut s = session();
+        let id = s.execute("insert.equation", &json!({"linear": "x/y"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.edit", &json!({"id": id, "at": [0, 0]})).unwrap();
+        s.execute("text.insert", &json!({"text": "hello"})).unwrap();
+        s.execute("text.edit", &json!({"id": id, "end": true})).unwrap();
+        s.execute("text.delete", &json!({"dir": "wordBackward"})).unwrap();
+        let sh = s.doc().unwrap().shape(deckcraft_model::ShapeId(id as u32)).unwrap().clone();
+        let runs = &sh.text.unwrap().paragraphs[0].runs;
+        assert!(runs.iter().all(|r| r.kind == deckcraft_model::text::RunKind::Text));
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), "hello");
     }
 }
