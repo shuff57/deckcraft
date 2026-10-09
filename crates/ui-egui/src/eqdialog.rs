@@ -149,15 +149,22 @@ fn preview(ui: &mut Ui, st: &mut EqState) {
     }
     let t = Tokens::get(ui.ctx());
     egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, t.border)).inner_margin(6.0).show(ui, |ui| {
+        // Fixed height: a justified layout would otherwise grow to the whole window.
         ui.set_min_size(vec2(PREVIEW_W, 64.0));
+        ui.set_max_height(PREVIEW_H);
         match st.preview.as_ref().and_then(|(_, t)| t.as_ref()) {
             Some((tex, px)) => {
                 let (w, h) = (px[0] as f32 / PREVIEW_SCALE as f32, px[1] as f32 / PREVIEW_SCALE as f32);
                 let k = (PREVIEW_W / w.max(1.0)).min(PREVIEW_H / h.max(1.0)).min(1.0);
-                ui.centered_and_justified(|ui| ui.image((tex.id(), vec2(w * k, h * k))));
+                let size = vec2(w * k, h * k);
+                ui.allocate_ui_with_layout(vec2(PREVIEW_W, size.y.max(64.0)), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                    ui.image((tex.id(), size))
+                });
             }
             None => {
-                ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Choose a structure or type an equation").color(Color32::GRAY)));
+                ui.allocate_ui_with_layout(vec2(PREVIEW_W, 64.0), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                    ui.label(egui::RichText::new("Choose a structure or type an equation").color(Color32::GRAY))
+                });
             }
         }
     });
@@ -349,8 +356,12 @@ mod tests {
     }
 
     fn harness(app: SlideApp) -> Harness<'static, SlideApp> {
+        harness_sized(app, vec2(900.0, 1000.0))
+    }
+
+    fn harness_sized(app: SlideApp, size: egui::Vec2) -> Harness<'static, SlideApp> {
         let mut fonts = false;
-        Harness::builder().with_size(vec2(900.0, 1000.0)).build_ui_state(
+        Harness::builder().with_size(size).build_ui_state(
             move |ui, app: &mut SlideApp| {
                 // The first frame only installs the fonts; they apply from the next one.
                 if !fonts {
@@ -372,6 +383,21 @@ mod tests {
 
     fn shape_count(app: &SlideApp) -> usize {
         app.session.active().and_then(|s| s.current_slide()).map(|s| s.shapes.len()).unwrap_or(0)
+    }
+
+    #[test]
+    fn short_window_keeps_palette_and_buttons_on_screen() {
+        let mut a = app();
+        open(&mut a, Value::Null);
+        let mut h = harness_sized(a, vec2(900.0, 640.0));
+        h.run();
+        h.run();
+        h.get_by_label("Square root").click_accesskit();
+        h.run();
+        for label in ["Fraction", "Insert", "Cancel"] {
+            let r = h.get_by_label(label).rect();
+            assert!(r.min.y >= 0.0 && r.max.y <= 640.0, "{label} off screen: {r:?}");
+        }
     }
 
     #[test]
