@@ -827,3 +827,33 @@ fn nesting_to_the_math_depth_cap_is_not_truncated() {
     assert_eq!(out.matches("<m:f>").count(), 40);
     assert_eq!(from_omml(&out), m);
 }
+
+const PP_SIN: &str = "<a14:m xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:oMathPara><m:oMath><m:func><m:funcPr><m:ctrlPr><a:rPr lang=\"en-US\" i=\"1\"/></m:ctrlPr></m:funcPr><m:fName><m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><a:rPr lang=\"en-US\" i=\"1\"/><m:t>sin</m:t></m:r></m:fName><m:e><m:r><a:rPr lang=\"en-US\" i=\"1\"/><m:t>x</m:t></m:r></m:e></m:func></m:oMath></m:oMathPara></a14:m>";
+
+#[test]
+fn powerpoint_func_keeps_structure() {
+    let m = from_omml(PP_SIN);
+    assert_eq!(m.body.len(), 1);
+    assert!(matches!(m.body[0].bare(), Node::Func { name, .. } if name == "sin"));
+    assert_eq!(to_linear(&m), "sin(x)");
+    let x = to_omml(&m);
+    assert!(x.contains("<m:funcPr><m:ctrlPr"), "{x}");
+    assert!(x.contains("<m:t>sin</m:t>") && x.contains("<m:sty m:val=\"p\"/>"), "{x}");
+    assert_eq!(to_omml(&from_omml(&x)), x);
+    assert_eq!(from_omml(&x), m);
+}
+
+#[test]
+fn rpr_out_of_schema_order_is_tree_idempotent() {
+    let src = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:rPr><m:scr m:val=\"script\"/><m:sty m:val=\"b\"/><m:lit/></m:rPr><m:t>x</m:t></m:r></m:oMath>";
+    let m = from_omml(src);
+    assert_eq!(from_omml(&to_omml(&m)), m);
+}
+
+#[test]
+fn arg_props_do_not_show_in_linear() {
+    let src = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:argPr><m:argSz m:val=\"-1\"/></m:argPr><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>";
+    let m = from_omml(src);
+    assert_eq!(to_linear(&m), "x^2");
+    assert!(to_omml(&m).contains("<m:argSz"));
+}

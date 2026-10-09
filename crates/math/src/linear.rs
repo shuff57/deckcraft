@@ -1333,6 +1333,8 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
                 }
             },
             Node::Raw(src) if src == crate::OMATH_BREAK => out.push(' '),
+            // Argument properties (`m:argPr`) carry no visible content.
+            Node::Raw(src) if src.starts_with("<m:argPr") => {}
             Node::Raw(src) => {
                 let t = raw_text(src);
                 if t.is_empty() {

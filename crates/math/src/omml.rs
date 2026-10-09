@@ -16,10 +16,19 @@ fn is_math(e: &XEl) -> bool {
 /// Children of `e`'s property container (`<local>Pr`) that the tree does not model.
 fn extra_pr(e: &XEl, modeled: &[&str]) -> Vec<(String, String)> {
     let Some(pr) = child(e, &format!("{}Pr", e.local())) else { return vec![] };
-    pr.els()
+    let mut v: Vec<(String, String)> = pr
+        .els()
         .filter(|c| !(is_math(c) && modeled.contains(&c.local())))
         .map(|c| (if is_math(c) { c.local().to_string() } else { c.name.clone() }, extra_xml(c)))
-        .collect()
+        .collect();
+    sort_pr(&mut v, &format!("{}Pr", e.local()));
+    v
+}
+
+/// Schema order, as the writer emits it, so a re-read tree equals the one that was written.
+fn sort_pr(v: &mut [(String, String)], tag: &str) {
+    let order = pr_order(tag);
+    v.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(order.len()));
 }
 
 /// Verbatim XML of a preserved property; the redundant `xmlns:m` is dropped because `to_omml`
@@ -183,6 +192,7 @@ fn convert_el(e: &XEl, out: &mut Seq) {
                     }
                 }
             }
+            sort_pr(&mut pr, "rPr");
             if pr.is_empty() && side.is_empty() {
                 push_styled(out, &s, style);
             } else {
@@ -239,9 +249,34 @@ fn convert_el(e: &XEl, out: &mut Seq) {
             out.push(keep(Node::Matrix { rows }, extra_pr(e, &[])));
         }
         "func" => {
+            let fname = child(e, "fName");
+            let runs_only = fname.is_some_and(|f| f.els().all(|c| is_math(c) && c.local() == "r"));
             let name = seq_of(e, "fName");
-            match plain_text(&name) {
-                Some(n) => out.push(keep(Node::Func { name: n.trim().to_string(), body: seq_of(e, "e") }, extra_pr(e, &[]))),
+            let bare: Seq = name.iter().map(|n| n.bare().clone()).collect();
+            match plain_text(&bare).filter(|_| runs_only) {
+                Some(n) => {
+                    let n = n.trim().to_string();
+                    // Keep the name run verbatim when it is not what the writer would produce
+                    // (PowerPoint puts `m:sty p` and an `a:rPr` there).
+                    let mut gen_run = String::new();
+                    run(&mut gen_run, &n, Some(Style::Plain), &Extra::default(), false);
+                    let mut raw_runs = String::new();
+                    if let Some(f) = fname {
+                        for c in f.els() {
+                            raw_runs.push_str(&extra_xml(c));
+                        }
+                    }
+                    let raw_runs = raw_runs.replace(&format!(" xmlns:m=\"{OMML_NS}\""), "");
+                    let mut pr = extra_pr(e, &[]);
+                    sort_pr(&mut pr, "funcPr");
+                    let side = if raw_runs == gen_run { vec![] } else { vec![raw_runs] };
+                    let node = Node::Func { name: n, body: seq_of(e, "e") };
+                    if pr.is_empty() && side.is_empty() {
+                        out.push(node);
+                    } else {
+                        out.push(Node::Props { extra: Extra { pr, side }, node: Box::new(node) });
+                    }
+                }
                 // A structured name (Word writes `lim` as a limLow here): keep it, then the body.
                 None => {
                     out.extend(name);
@@ -367,6 +402,12 @@ fn pr(out: &mut String, tag: &str, generated: Vec<(String, String)>, x: &Extra, 
     out.push_str("</m:");
     out.push_str(tag);
     out.push('>');
+}
+
+fn esc(s: &str) -> String {
+    let mut o = String::new();
+    xml::escape(s, &mut o);
+    o
 }
 
 fn run(out: &mut String, text: &str, style: Option<Style>, x: &Extra, force: bool) {
@@ -529,7 +570,11 @@ fn write_node(out: &mut String, n: &Node, depth: usize, x: &Extra) {
             open(out, "func");
             pr(out, "funcPr", vec![], x, false);
             open(out, "fName");
-            run(out, name, Some(Style::Plain), &Extra::default(), false);
+            match x.side.first() {
+                // Verbatim name run, valid only while it still carries the name.
+                Some(raw) if raw.contains(&esc(name)) => out.push_str(raw),
+                _ => run(out, name, Some(Style::Plain), &Extra::default(), false),
+            }
             close(out, "fName");
             wrap(out, "e", body, depth);
             close(out, "func");

@@ -688,3 +688,34 @@ fn bisect_slide_variants() {
         std::fs::write(format!("{dir}/v-only{k}.pptx"), one(s)).expect("write");
     }
 }
+
+#[test]
+fn equation_in_table_cell_survives_round_trip() {
+    let mut p = rich_deck();
+    let omml = r#"<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara>"#;
+    let mut idx = None;
+    for (i, sh) in p.slides[3].shapes.iter().enumerate() {
+        if matches!(sh.kind, ShapeKind::Table(_)) {
+            idx = Some(i);
+        }
+    }
+    let i = idx.expect("table");
+    let mut s = (*p.slides[3]).clone();
+    if let ShapeKind::Table(t) = &mut s.shapes[i].kind
+        && let Some(cell) = t.cell_mut(0, 0)
+    {
+        cell.text = TextBody {
+            paragraphs: vec![Paragraph {
+                runs: vec![Run { text: "a/b".into(), props: RunProps::default(), kind: RunKind::Math { omml: omml.into() } }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+    }
+    p.slides[3] = Arc::new(s);
+    let q = round(&p);
+    let ShapeKind::Table(t) = &q.slides[3].shapes[i].kind else { panic!("table") };
+    let run = &t.rows[0].cells[0].text.paragraphs[0].runs[0];
+    assert!(matches!(&run.kind, RunKind::Math { omml } if omml.contains("<m:f>")), "{run:?}");
+    assert_eq!(run.text, "a/b");
+}
