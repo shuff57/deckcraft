@@ -174,11 +174,15 @@ fn backspace_deletes_the_previous_atom_and_unwraps_empty_structures() {
     assert_eq!(e.caret().pos, 1);
     e.key(Key::Backspace, false);
     assert!(e.is_blank());
-    // Backspace over a whole fraction removes it.
+    // Backspace behind a whole fraction steps into it; a second one deletes its last atom.
     let mut e = typed("a/b");
     e.key(Key::Right, false);
     e.key(Key::Backspace, false);
-    assert!(e.is_blank());
+    assert!(!e.is_blank(), "one key never wipes a fraction");
+    assert_eq!(e.caret().path, vec![(0, 1)]);
+    e.key(Key::Backspace, false);
+    assert_eq!(e.caret().path, vec![(0, 1)]);
+    assert!(!e.is_blank());
     // Backspace in the denominator at its start unwraps the fraction.
     let mut e = typed("a/b");
     e.key(Key::Up, false);
@@ -213,12 +217,13 @@ fn delete_removes_the_next_atom() {
     e.key(Key::Home, false);
     e.key(Key::Delete, false);
     assert_eq!(lin(&e), "bc");
-    // Delete in front of a structure removes all of it.
+    // Delete in front of a structure steps into it instead of wiping it.
     let mut e = typed("a/b");
     e.key(Key::Home, false);
     e.key(Key::Home, false);
     e.key(Key::Delete, false);
-    assert!(e.is_blank());
+    assert!(!e.is_blank());
+    assert_eq!(e.caret().path, vec![(0, 0)]);
     // Delete at the end of an empty structure removes it.
     let mut e = ed();
     e.insert_template(&tpl("sqrt"));
@@ -566,4 +571,108 @@ fn plain_fence_characters_in_hostile_order_stay_valid() {
         e.type_str(")]}");
     }
     assert!(e.is_valid());
+}
+
+#[test]
+fn backspace_after_a_filled_structure_steps_in_then_deletes_inside() {
+    for src in ["x+a/b", "x+sqrtab", "x+(ab)"] {
+        let mut e = typed(src);
+        e.key(Key::Right, false);
+        let before = lin(&e);
+        e.key(Key::Backspace, false);
+        assert_eq!(lin(&e), before, "{src}: first Backspace only enters");
+        assert!(!e.caret().path.is_empty(), "{src}");
+        e.key(Key::Backspace, false);
+        assert_ne!(lin(&e), before, "{src}: second Backspace deletes an atom");
+        assert!(lin(&e).starts_with("x+"), "{src}");
+    }
+}
+
+#[test]
+fn undo_and_redo_restore_tree_and_caret() {
+    let mut e = typed("x^2");
+    e.key(Key::Right, false);
+    e.type_str("+1");
+    assert!(e.undo());
+    assert_eq!(lin(&e), "x^2");
+    assert!(e.undo());
+    assert!(e.is_blank());
+    assert!(!e.undo());
+    assert!(e.redo());
+    assert_eq!(lin(&e), "x^2");
+    assert!(e.redo());
+    assert_eq!(lin(&e), "x^2+1");
+    assert!(!e.redo());
+    // A wiped fraction comes back.
+    let mut e = typed("a/b");
+    e.select_all();
+    e.key(Key::Backspace, false);
+    assert!(e.is_blank());
+    e.key(Key::Undo, false);
+    assert_eq!(lin(&e).replace(['(', ')'], ""), "a/b");
+    // A new edit drops the redo branch.
+    e.type_str("c");
+    assert!(!e.redo());
+}
+
+#[test]
+fn cut_and_copy_use_linear_text() {
+    let mut e = typed("ab+c");
+    assert_eq!(e.selected_linear(), None);
+    e.key(Key::Left, true);
+    e.key(Key::Left, true);
+    assert_eq!(e.selected_linear().as_deref(), Some("+c"));
+    assert_eq!(e.cut().as_deref(), Some("+c"));
+    assert_eq!(lin(&e), "ab");
+    e.key(Key::Undo, false);
+    assert_eq!(lin(&e), "ab+c");
+}
+
+#[test]
+fn tab_walks_the_places_and_never_leaves_the_tree() {
+    let mut e = typed("a/b");
+    e.key(Key::Up, false);
+    e.key(Key::Tab, false);
+    assert_eq!(e.caret().path, vec![(0, 1)], "numerator to denominator");
+    e.key(Key::Tab, false);
+    assert!(e.caret().path.is_empty(), "out of the last place");
+    e.key(Key::Tab, true);
+    assert_eq!(e.caret().path, vec![(0, 1)], "Shift+Tab goes back");
+    let mut e = typed("x^2");
+    e.key(Key::Tab, false);
+    e.type_str("+1");
+    assert_eq!(lin(&e), "x^2+1", "Tab out of the exponent keeps typing in the tree");
+    let mut e = typed("[1,2;3,4]");
+    for _ in 0..50 {
+        e.key(Key::Tab, false);
+        e.key(Key::Tab, true);
+        assert!(e.is_valid());
+    }
+}
+
+#[test]
+fn parentheses_around_a_denominator_are_dropped_like_the_numerator() {
+    let e = typed("(x+1)/(x-1)");
+    let Some(Node::Frac { num, den }) = e.math().body.first() else { panic!("{:?}", e.math().body) };
+    assert!(!matches!(num.first(), Some(Node::Delim { .. })));
+    assert!(!matches!(den.first(), Some(Node::Delim { .. })), "{den:?}");
+    // Parentheses inside a longer denominator stay.
+    let e = typed("a/(b)c");
+    assert!(matches!(e.math().body.first(), Some(Node::Frac { .. })));
+}
+
+#[test]
+fn hostile_keys_with_undo_never_panic() {
+    let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Backspace, Key::Delete, Key::Tab, Key::Undo, Key::Redo];
+    let mut seed = 12345u64;
+    let mut e = ed();
+    for _ in 0..3000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (seed >> 33) as usize;
+        match r % 4 {
+            0 => e.type_str(["x", "^", "_", "/", "(", ")", "sqrt", "alpha", "+", "-"][r / 4 % 10]),
+            _ => e.key(keys[r / 4 % keys.len()], r % 7 == 0),
+        }
+        assert!(e.is_valid());
+    }
 }

@@ -31,6 +31,10 @@ pub enum Key {
     End,
     Backspace,
     Delete,
+    /// Next place (cell, numerator, exponent, ...); with Shift the previous one.
+    Tab,
+    Undo,
+    Redo,
 }
 
 impl Key {
@@ -45,6 +49,9 @@ impl Key {
             "end" => Key::End,
             "backspace" => Key::Backspace,
             "delete" | "del" => Key::Delete,
+            "tab" => Key::Tab,
+            "undo" => Key::Undo,
+            "redo" => Key::Redo,
             _ => return None,
         })
     }
@@ -429,6 +436,9 @@ const ARG_ENDERS: &str = "+\u{2212}=<>,\u{B1}\u{D7}\u{B7}";
 /// Most characters one [`Editor::type_str`] call processes.
 const MAX_TYPED: usize = 100_000;
 
+/// Most single steps one Tab takes looking for the next place.
+const MAX_TAB_STEPS: usize = 10_000;
+
 /// A math tree being edited with a caret and an optional selection.
 #[derive(Debug, Clone)]
 pub struct Editor {
@@ -436,12 +446,25 @@ pub struct Editor {
     caret: Caret,
     /// Other end of the selection, a position in the caret's own sequence.
     anchor: Option<usize>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+}
+
+/// Most edits kept for undo.
+const MAX_HISTORY: usize = 200;
+
+/// A state to go back to.
+#[derive(Debug, Clone)]
+struct Snap {
+    math: Math,
+    caret: Caret,
+    anchor: Option<usize>,
 }
 
 impl Editor {
     /// Edit `math` with the caret at the end of the top row.
     pub fn new(math: Math) -> Editor {
-        let mut e = Editor { math, caret: Caret::default(), anchor: None };
+        let mut e = Editor { math, caret: Caret::default(), anchor: None, undo: vec![], redo: vec![] };
         e.caret.pos = units(&e.math.body);
         e
     }
@@ -537,13 +560,77 @@ impl Editor {
 
     /// Type text: every character as if typed on the keyboard.
     pub fn type_str(&mut self, s: &str) {
-        for c in s.chars().take(MAX_TYPED) {
-            self.type_char(c);
-        }
+        self.tracked(|e| {
+            for c in s.chars().take(MAX_TYPED) {
+                e.type_char_raw(c);
+            }
+        });
     }
 
     /// Type one character.
     pub fn type_char(&mut self, c: char) {
+        self.tracked(|e| e.type_char_raw(c));
+    }
+
+    /// Run an edit and, when it changed the tree, make it one undo step.
+    fn tracked(&mut self, f: impl FnOnce(&mut Self)) {
+        let snap = Snap { math: self.math.clone(), caret: self.caret.clone(), anchor: self.anchor };
+        f(self);
+        if snap.math != self.math {
+            self.undo.push(snap);
+            if self.undo.len() > MAX_HISTORY {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+    }
+
+    fn snap(&self) -> Snap {
+        Snap { math: self.math.clone(), caret: self.caret.clone(), anchor: self.anchor }
+    }
+
+    fn restore(&mut self, s: Snap) {
+        self.math = s.math;
+        self.caret = s.caret;
+        self.anchor = s.anchor;
+        self.fix();
+    }
+
+    /// Step back one edit. False when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else { return false };
+        let cur = self.snap();
+        self.redo.push(cur);
+        self.restore(prev);
+        true
+    }
+
+    /// Redo an undone edit. False when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else { return false };
+        let cur = self.snap();
+        self.undo.push(cur);
+        self.restore(next);
+        true
+    }
+
+    /// The selection as linear text (for Copy), or `None` with no selection.
+    pub fn selected_linear(&self) -> Option<String> {
+        let (a, b) = self.selection()?;
+        let mut tmp = self.clone();
+        let body = tmp.take_range(a, b);
+        let m = Math { body, ..Math::default() };
+        Some(crate::to_linear(&m))
+    }
+
+    /// Cut: the selection as linear text, removed from the tree.
+    pub fn cut(&mut self) -> Option<String> {
+        let t = self.selected_linear()?;
+        self.key(Key::Delete, false);
+        Some(t)
+    }
+
+    fn type_char_raw(&mut self, c: char) {
         self.fix();
         match c {
             '^' => self.script(true),
@@ -698,6 +785,7 @@ impl Editor {
             {
                 self.caret = Caret { path, pos: after };
                 self.anchor = None;
+                self.unwrap_frac_paren();
                 return true;
             }
             if c + 1 != children(node).len() {
@@ -708,10 +796,27 @@ impl Editor {
         false
     }
 
+    /// A fraction's numerator or denominator that is just one `( )` group shows no parentheses
+    /// (the bar already groups): typing `(x-1)` in a denominator reads like the numerator does.
+    fn unwrap_frac_paren(&mut self) {
+        let Some(&(pi, _)) = self.caret.path.last() else { return };
+        let parent = self.caret.path.get(..self.caret.path.len() - 1).and_then(|p| seq_at(&self.math.body, p));
+        if !parent.and_then(|s| s.get(pi)).is_some_and(|n| matches!(n.bare(), Node::Frac { .. })) {
+            return;
+        }
+        if let Some(seq) = self.seq_mut() {
+            let term = std::mem::take(seq);
+            *seq = unwrap_paren(term);
+        }
+        self.caret.pos = self.len_here();
+    }
+
     /// Insert a symbol from the palette, replacing the selection. No name conversion.
     pub fn insert_symbol(&mut self, c: char) {
-        self.fix();
-        self.insert_char(c);
+        self.tracked(|e| {
+            e.fix();
+            e.insert_char(c);
+        });
     }
 
     fn take_range(&mut self, a: usize, b: usize) -> Vec<Node> {
@@ -967,6 +1072,10 @@ impl Editor {
     /// before the caret (or the selection) as its base; other structures wrap the selection
     /// into their first blank. The caret lands in the first blank place.
     pub fn insert_template(&mut self, t: &Math) {
+        self.tracked(|e| e.insert_template_raw(t));
+    }
+
+    fn insert_template_raw(&mut self, t: &Math) {
         self.fix();
         if !self.can_nest() {
             return;
@@ -1041,8 +1150,26 @@ impl Editor {
 
     /// Press a navigation or deletion key; `shift` extends the selection (Left, Right, Home, End).
     pub fn key(&mut self, key: Key, shift: bool) {
+        match key {
+            Key::Undo => {
+                let _ = self.undo();
+            }
+            Key::Redo => {
+                let _ = self.redo();
+            }
+            Key::Backspace | Key::Delete => self.tracked(|e| e.key_raw(key, shift)),
+            _ => self.key_raw(key, shift),
+        }
+    }
+
+    fn key_raw(&mut self, key: Key, shift: bool) {
         self.fix();
         match key {
+            Key::Undo | Key::Redo => {}
+            Key::Tab => {
+                self.anchor = None;
+                self.tab(shift);
+            }
             Key::Backspace => self.backspace(),
             Key::Delete => self.delete_forward(),
             Key::Left | Key::Right | Key::Home | Key::End if shift => self.extend(key),
@@ -1072,6 +1199,23 @@ impl Editor {
             }
         }
         self.fix();
+    }
+
+    /// Move to the next (or previous) place of the tree: the next cell, the denominator after the
+    /// numerator, out of the last place. Stays put at the ends.
+    fn tab(&mut self, back: bool) {
+        let start = self.caret.path.clone();
+        for _ in 0..MAX_TAB_STEPS {
+            let before = self.caret.clone();
+            if back {
+                self.move_left();
+            } else {
+                self.move_right();
+            }
+            if self.caret.path != start || self.caret == before {
+                return;
+            }
+        }
     }
 
     fn extend(&mut self, key: Key) {
@@ -1210,10 +1354,25 @@ impl Editor {
         self.anchor = None;
         let pos = self.caret.pos;
         if pos > 0 {
-            self.delete_range(pos - 1, pos);
+            // Behind a structure with something in it: step inside first (the next Backspace
+            // deletes from its end), so one key never wipes a whole fraction.
+            if self.solid_structure(pos - 1) {
+                self.move_left();
+            } else {
+                self.delete_range(pos - 1, pos);
+            }
         } else {
             self.dissolve();
         }
+    }
+
+    /// True when the unit at `pos` is a structure that holds something (so deleting it would
+    /// lose content).
+    fn solid_structure(&self, pos: usize) -> bool {
+        let Some((i, false, kids, _)) = self.unit_info(pos) else { return false };
+        kids > 0
+            && self.caret.path.len() < MAX_DEPTH
+            && self.seq().get(i).is_some_and(|n| children(n).iter().any(|k| units(k) > 0))
     }
 
     fn delete_forward(&mut self) {
@@ -1224,7 +1383,11 @@ impl Editor {
         self.anchor = None;
         let pos = self.caret.pos;
         if pos < self.len_here() {
-            self.delete_range(pos, pos + 1);
+            if self.solid_structure(pos) {
+                self.move_right();
+            } else {
+                self.delete_range(pos, pos + 1);
+            }
         } else {
             let _ = self.remove_if_empty();
         }
