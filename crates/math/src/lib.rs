@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_DEPTH: usize = 48;
 
 /// Maximum number of XML elements read from one OMML document; the rest is dropped.
-pub const MAX_NODES: usize = 50_000;
+pub const MAX_NODES: usize = 250_000;
 
 /// A sequence of math nodes.
 pub type Seq = Vec<Node>;
@@ -34,11 +34,14 @@ pub struct Math {
     pub para: bool,
     /// Paragraph justification (`m:oMathParaPr/m:jc`), only meaningful with `para`.
     pub jc: Option<String>,
+    /// Attributes of the (first) `m:oMath` element, as ` name="value"` text ready to write.
+    #[serde(default)]
+    pub attrs: String,
 }
 
 impl Math {
     pub fn new(body: Seq) -> Self {
-        Math { body, para: false, jc: None }
+        Math { body, para: false, jc: None, attrs: String::new() }
     }
     pub fn is_empty(&self) -> bool {
         self.body.iter().all(|n| matches!(n, Node::Text(t) if t.is_empty()))

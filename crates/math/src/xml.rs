@@ -215,7 +215,7 @@ pub fn start_extras(e: &XEl, omml_ns: &str) -> String {
 fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
     let name = String::from_utf8_lossy(b.name().as_ref()).into_owned();
     let mut attrs = vec![];
-    for a in b.attributes().with_checks(false).flatten() {
+    for a in b.attributes().with_checks(false).flatten().take(MAX_NS_DECLS + MAX_ATTRS + 64) {
         let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
         let v =
             a.decode_and_unescape_value(reader.decoder()).map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
@@ -242,6 +242,9 @@ fn push_text(p: &mut XEl, s: &str) {
 /// per subtree. Both bound the work and the size of hostile namespace input.
 const MAX_NS_DECLS: usize = 64;
 const MAX_UNBOUND: usize = 64;
+/// Most plain attributes kept on one element. Re-emission scans an element's attributes once per
+/// attribute, so an unbounded count would be quadratic on hostile input.
+const MAX_ATTRS: usize = 256;
 /// Bytes of inherited declarations copied onto one element, and onto all elements of a document.
 const MAX_INHERIT_ELEM: usize = 8 * 1024;
 const MAX_INHERIT_DOC: usize = 256 * 1024;
@@ -264,12 +267,14 @@ fn is_decl(k: &str) -> bool {
 /// Keep at most [`MAX_NS_DECLS`] namespace declarations on an element.
 fn cap_decls(el: &mut XEl) {
     let mut seen = 0usize;
+    let mut plain = 0usize;
     el.attrs.retain(|(k, _)| {
         if is_decl(k) {
             seen += 1;
             seen <= MAX_NS_DECLS
         } else {
-            true
+            plain += 1;
+            plain <= MAX_ATTRS
         }
     });
 }

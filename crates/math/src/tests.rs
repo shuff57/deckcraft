@@ -1053,3 +1053,64 @@ fn sibling_omath_each_declare_the_namespace() {
 fn func_without_fname_is_idempotent() {
     assert_stable(&wrap_m(r#"<m:func><m:e><m:r><m:t>x</m:t></m:r></m:e></m:func>"#));
 }
+
+#[test]
+fn many_attributes_are_bounded() {
+    let mut attrs = String::new();
+    for i in 0..200_000 {
+        attrs.push_str(&format!(" x:a{i}=\"1\""));
+    }
+    let src = format!(
+        r#"<m:oMath xmlns:m="{NS}" xmlns:x="urn:x"><m:f{attrs}><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>"#
+    );
+    let t = std::time::Instant::now();
+    let out = to_omml(&from_omml(&src));
+    assert!(t.elapsed().as_secs() < 5, "slow: {:?}", t.elapsed());
+    assert!(out.len() < 100_000, "{}", out.len());
+    assert_stable(&out);
+}
+
+#[test]
+fn func_with_foreign_child_and_attribute_is_idempotent() {
+    let out = assert_stable(&wrap_m(
+        r#"<m:func xmlns:x="urn:x" x:a="1"><m:fName><m:r><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>x</m:t></m:r></m:e><x:ext a="1"/></m:func>"#,
+    ));
+    assert_eq!(out.matches("<x:ext").count(), 1, "{out}");
+    assert_eq!(out.matches("x:a=").count(), 1, "{out}");
+}
+
+#[test]
+fn foreign_content_on_mr_num_den_e_omath_survives() {
+    let out = assert_stable(&format!(
+        r#"<m:oMath xmlns:m="{NS}" xmlns:x="urn:x" x:o="1"><m:f><m:num x:n="1"><m:r><m:t>a</m:t></m:r></m:num><m:den x:d="1"><m:r><m:t>b</m:t></m:r></m:den></m:f><m:m><m:mr x:r="1"><m:e x:e="1"><m:r><m:t>1</m:t></m:r></m:e><x:in/></m:mr></m:m></m:oMath>"#
+    ));
+    for n in ["x:o=", "x:n=", "x:d=", "x:r=", "x:e=", "<x:in"] {
+        assert!(out.contains(n), "{n} lost: {out}");
+    }
+}
+
+#[test]
+fn foreign_child_between_delimiter_items_keeps_position() {
+    let out = assert_stable(&wrap_m(r#"<m:d xmlns:x="urn:x"><m:e><m:r><m:t>a</m:t></m:r></m:e><x:mid/><m:e><m:r><m:t>b</m:t></m:r></m:e></m:d>"#));
+    let (a, mid, b) = (out.find(">a<"), out.find("<x:mid"), out.find(">b<"));
+    assert!(a < mid && mid < b, "{out}");
+}
+
+#[test]
+fn thirty_thousand_run_equation_keeps_every_run() {
+    let mut src = format!(r#"<m:oMath xmlns:m="{NS}">"#);
+    for _ in 0..30_000 {
+        src.push_str("<m:r><m:t>x</m:t></m:r><m:r><m:rPr><m:sty m:val=\"b\"/></m:rPr><m:t>y</m:t></m:r>");
+    }
+    src.push_str("<m:r><m:t>END</m:t></m:r></m:oMath>");
+    let out = to_omml(&from_omml(&src));
+    assert!(out.contains("END"));
+}
+
+#[test]
+fn omath_attributes_survive_on_first_and_later_equations() {
+    let out = assert_stable(&format!(
+        r#"<m:oMathPara xmlns:m="{NS}" xmlns:x="urn:x"><m:oMath x:a="1"><m:r><m:t>a</m:t></m:r></m:oMath><m:oMath x:b="2"><m:r><m:t>b</m:t></m:r></m:oMath></m:oMathPara>"#
+    ));
+    assert!(out.contains("x:a=\"1\"") && out.contains("x:b=\"2\""), "{out}");
+}

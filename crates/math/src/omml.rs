@@ -161,8 +161,57 @@ fn convert_children(e: &XEl) -> Seq {
     out
 }
 
+/// Structural children of each modelled element (the property container is implied).
+fn kids_of(local: &str) -> Option<&'static [&'static str]> {
+    Some(match local {
+        "f" => &["num", "den"],
+        "rad" => &["deg", "e"],
+        "sSup" => &["e", "sup"],
+        "sSub" => &["e", "sub"],
+        "sSubSup" => &["e", "sub", "sup"],
+        "nary" => &["sub", "sup", "e"],
+        "d" | "eqArr" | "acc" | "bar" | "groupChr" | "box" | "borderBox" => &["e"],
+        "m" => &["mr"],
+        "func" => &["fName", "e"],
+        "limLow" | "limUpp" => &["e", "lim"],
+        "sPre" => &["sub", "sup", "e"],
+        _ => return None,
+    })
+}
+
+/// True when the tree cannot hold everything in `e` in place: attributes or foreign children on
+/// an inner container (`m:num`, `m:e`, `m:mr`, ...), a repeated container, or a foreign child
+/// ahead of a modelled one (the tail is written last). Such an element is kept verbatim.
+fn needs_raw(e: &XEl, kids: &[&str]) -> bool {
+    let prc = format!("{}Pr", e.local());
+    let mut foreign_seen = false;
+    let mut seen: Vec<&str> = vec![];
+    let repeats = matches!(e.local(), "d" | "eqArr" | "m");
+    for c in e.els() {
+        let modeled = is_math(c) && (c.local() == prc || kids.contains(&c.local()));
+        if !modeled {
+            foreign_seen = true;
+            continue;
+        }
+        if foreign_seen || (!repeats && seen.contains(&c.local())) || !xml::start_extras(c, OMML_NS).is_empty() {
+            return true;
+        }
+        seen.push(c.local());
+        if c.local() == "mr" && (c.els().any(|g| !(is_math(g) && g.local() == "e")) || c.els().any(|g| !xml::start_extras(g, OMML_NS).is_empty())) {
+            return true;
+        }
+    }
+    false
+}
+
 fn convert_el(e: &XEl, out: &mut Seq) {
     if !is_math(e) {
+        out.push(raw(e));
+        return;
+    }
+    if let Some(kids) = kids_of(e.local())
+        && needs_raw(e, kids)
+    {
         out.push(raw(e));
         return;
     }
@@ -343,8 +392,19 @@ fn raw(e: &XEl) -> Node {
 /// Separate the second and later `m:oMath` of a document from what came before.
 fn join_omath(e: &XEl, m: &mut Math, seen: &mut usize) {
     if is_math(e) && e.local() == "oMath" {
+        // Bare declarations are not an attribute worth carrying; the Raw nodes bring their own.
+        let plain = e.attrs.iter().any(|(k, _)| k != "xmlns" && !k.starts_with("xmlns:"));
+        let attrs = if plain { xml::start_extras(e, OMML_NS) } else { String::new() };
         if *seen > 0 {
-            m.body.push(Node::Raw(OMATH_BREAK.to_string()));
+            let mut brk = OMATH_BREAK.to_string();
+            if !attrs.is_empty() {
+                brk.pop();
+                brk.push_str(&attrs);
+                brk.push('>');
+            }
+            m.body.push(Node::Raw(brk));
+        } else {
+            m.attrs = attrs;
         }
         *seen += 1;
     }
@@ -592,13 +652,13 @@ fn write_node(out: &mut String, n: &Node, depth: usize, x: &Extra) {
         Node::Func { name, body } => {
             open(out, "func", x);
             pr(out, "funcPr", vec![], x, false);
-            open(out, "fName", x);
+            open(out, "fName", &Extra::default());
             match x.side.first() {
                 // Verbatim name run, valid only while it still carries the name.
                 Some(raw) if name_matches(raw, name) => out.push_str(raw),
                 _ => run(out, name, Some(Style::Plain), &Extra::default(), false),
             }
-            close(out, "fName", x);
+            close(out, "fName", &Extra::default());
             wrap(out, "e", body, depth);
             close(out, "func", x);
         }
@@ -671,11 +731,15 @@ pub fn to_omml(m: &Math) -> String {
             val(&mut out, "jc", jc);
             out.push_str("</m:oMathParaPr>");
         }
-        out.push_str("<m:oMath>");
+        out.push_str("<m:oMath");
+        out.push_str(&m.attrs);
+        out.push('>');
     } else {
         out.push_str("<m:oMath xmlns:m=\"");
         out.push_str(OMML_NS);
-        out.push_str("\">");
+        out.push('"');
+        out.push_str(&m.attrs);
+        out.push('>');
     }
     write_seq(&mut out, &m.body, 0);
     out.push_str("</m:oMath>");
