@@ -599,3 +599,46 @@ fn matrix_cells_are_trimmed_and_minus_is_typographic() {
     let q = from_linear("x = (-b +- sqrt(b^2 - 4ac)) / (2a)");
     assert!(to_omml(&q).contains("\u{2212}b"));
 }
+
+const HAND_SAMPLE: &str = r#"<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:t>y=</m:t></m:r><m:f><m:num><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:num><m:den><m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e><m:r><m:t>z</m:t></m:r></m:e></m:rad></m:den></m:f><m:sSub><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub></m:sSub><m:sSubSup><m:e><m:r><m:t>b</m:t></m:r></m:e><m:sub><m:r><m:t>j</m:t></m:r></m:sub><m:sup><m:r><m:t>k</m:t></m:r></m:sup></m:sSubSup><m:sPre><m:sub><m:r><m:t>1</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup><m:e><m:r><m:t>C</m:t></m:r></m:e></m:sPre><m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub><m:r><m:t>n=1</m:t></m:r></m:sub><m:sup><m:r><m:t>N</m:t></m:r></m:sup><m:e><m:r><m:t>n</m:t></m:r></m:e></m:nary><m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e><m:r><m:t>p</m:t></m:r></m:e><m:e><m:r><m:t>q</m:t></m:r></m:e></m:d><m:m><m:mr><m:e><m:r><m:t>1</m:t></m:r></m:e><m:e><m:r><m:t>2</m:t></m:r></m:e></m:mr><m:mr><m:e><m:r><m:t>3</m:t></m:r></m:e><m:e><m:r><m:t>4</m:t></m:r></m:e></m:mr></m:m><m:func><m:fName><m:r><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>t</m:t></m:r></m:e></m:func><m:acc><m:accPr><m:chr m:val="&#x302;"/></m:accPr><m:e><m:r><m:t>v</m:t></m:r></m:e></m:acc><m:bar><m:barPr><m:pos m:val="top"/></m:barPr><m:e><m:r><m:t>w</m:t></m:r></m:e></m:bar><m:limUpp><m:e><m:r><m:t>u</m:t></m:r></m:e><m:lim><m:r><m:t>~</m:t></m:r></m:lim></m:limUpp><m:glossary x:k="1" xmlns:x="urn:x"><m:e>  keep &amp; me </m:e></m:glossary></m:oMath></m:oMathPara>"#;
+
+#[test]
+fn hand_sample_parse_emit_parse_is_idempotent() {
+    let m = from_omml(HAND_SAMPLE);
+    assert!(m.para);
+    // Every listed structure is typed; only the unknown element is Raw.
+    let raws: Vec<&Node> = m.body.iter().filter(|n| matches!(n, Node::Raw(_))).collect();
+    assert_eq!(raws.len(), 1);
+    let e1 = to_omml(&m);
+    let m2 = from_omml(&e1);
+    assert_eq!(m2, m);
+    assert_eq!(to_omml(&m2), e1);
+    let lin = to_linear(&m);
+    assert!(lin.contains("sin") && lin.contains("2"), "{lin}");
+}
+
+#[test]
+fn unknown_elements_survive_byte_identical() {
+    let m = from_omml(HAND_SAMPLE);
+    let raw = m.body.iter().find_map(|n| if let Node::Raw(r) = n { Some(r.clone()) } else { None });
+    let raw = raw.expect("raw node");
+    assert!(raw.contains(r#"<m:e>  keep &amp; me </m:e>"#), "{raw}");
+    let out = to_omml(&m);
+    assert!(out.contains(&raw), "raw not re-emitted verbatim");
+    // And again after a second generation.
+    let again = from_omml(&out);
+    assert_eq!(to_omml(&again).matches(&raw).count(), 1);
+}
+
+#[test]
+fn node_cap_bounds_huge_input() {
+    let mut s = format!(r#"<m:oMath xmlns:m="{NS}">"#);
+    for _ in 0..200_000 {
+        s.push_str("<m:r><m:t>a</m:t></m:r>");
+    }
+    s.push_str("</m:oMath>");
+    let m = from_omml(&s);
+    let chars: usize = m.body.iter().map(|n| if let Node::Text(t) = n { t.len() } else { 0 }).sum();
+    assert!(chars > 1000 && chars <= MAX_NODES, "{chars}");
+    let _ = to_omml(&m);
+}

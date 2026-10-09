@@ -1084,6 +1084,7 @@ dependencies = [
  "deckcraft-color",
  "deckcraft-engine",
  "deckcraft-geom",
+ "deckcraft-math",
  "deckcraft-model",
  "image",
  "log",

@@ -342,7 +342,7 @@ pub fn rich_deck() -> Presentation {
                 text: "x=1".into(),
                 props: RunProps::default(),
                 kind: RunKind::Math {
-                    omml: r#"<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath></m:oMathPara>"#.into(),
+                    omml: r#"<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:f><m:num><m:r><a:rPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" lang="en-US" sz="2800" b="1"/><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath></m:oMathPara>"#.into(),
                 },
             }],
             ..Default::default()
@@ -442,7 +442,9 @@ fn text_and_formatting_round_trip() {
     let eq = by_name(&q.slides[5], "Equation");
     let run = &eq.text.as_ref().expect("text").paragraphs[0].runs[0];
     assert!(matches!(&run.kind, RunKind::Math { omml } if omml.contains("oMath")), "{run:?}");
-    assert_eq!(run.text, "x=1");
+    assert_eq!(run.text, "x/2", "text is the linear form, not the raw m:t concatenation");
+    assert_eq!(run.props.size, Some(28.0));
+    assert_eq!(run.props.bold, Some(true));
 }
 
 #[test]

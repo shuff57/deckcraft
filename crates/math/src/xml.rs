@@ -1,7 +1,7 @@
 //! Tiny generic XML tree used by the OMML reader. Infallible: malformed input yields whatever
 //! was parsed up to the error.
 
-use crate::MAX_DEPTH;
+use crate::{MAX_DEPTH, MAX_NODES};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
@@ -144,6 +144,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
     let mut stack: Vec<XEl> = vec![];
     let mut roots: Vec<XEl> = vec![];
     let mut overflow = 0usize;
+    let mut nodes = 0usize;
     let close = |stack: &mut Vec<XEl>, roots: &mut Vec<XEl>| {
         if let Some(el) = stack.pop() {
             match stack.last_mut() {
@@ -153,6 +154,12 @@ pub fn parse(xml: &str) -> Vec<XEl> {
         }
     };
     while let Ok(ev) = reader.read_event() {
+        if matches!(ev, Event::Start(_) | Event::Empty(_)) {
+            nodes += 1;
+            if nodes > MAX_NODES {
+                break;
+            }
+        }
         match ev {
             Event::Start(b) => {
                 if overflow > 0 || stack.len() >= MAX_DEPTH {

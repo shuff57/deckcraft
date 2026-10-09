@@ -521,15 +521,14 @@ pub fn paragraph(imp: &mut Imp, part: &Part, p: &El) -> Paragraph {
                 para.runs.push(Run { text, props, kind: RunKind::Field { field: e.attr("type").unwrap_or("").to_string() } });
             }
             "m" => {
-                // Office Math (a14:m) — keep the OMML and its plain text.
-                let mut text = String::new();
-                let mut ts = vec![];
-                e.find_all("t", &mut ts);
-                for t in ts {
-                    text.push_str(&t.text());
-                }
+                // Office Math (a14:m): keep the OMML verbatim; `text` is its linear form and the
+                // run props come from the first `a:rPr` inside an `m:r`.
                 let omml = e.elements().map(|c| c.to_xml()).collect::<String>();
-                para.runs.push(Run { text, props: RunProps::default(), kind: RunKind::Math { omml } });
+                let text = deckcraft_math::to_linear(&deckcraft_math::from_omml(&omml));
+                let mut rprs = vec![];
+                e.find_all("rPr", &mut rprs);
+                let props = rprs.into_iter().find(|r| r.prefix() == "a").map(|r| rpr(imp, part, r)).unwrap_or_default();
+                para.runs.push(Run { text, props, kind: RunKind::Math { omml } });
             }
             "endParaRPr" => para.end_props = rpr(imp, part, e),
             _ => {}

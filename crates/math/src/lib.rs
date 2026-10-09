@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 /// Maximum nesting depth honoured anywhere in this crate (parsing, printing, layout).
 pub const MAX_DEPTH: usize = 48;
 
+/// Maximum number of XML elements read from one OMML document; the rest is dropped.
+pub const MAX_NODES: usize = 50_000;
+
 /// A sequence of math nodes.
 pub type Seq = Vec<Node>;
 
