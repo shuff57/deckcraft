@@ -1009,7 +1009,8 @@ mod tests {
     fn tall_brackets_are_rules_that_enclose_the_content() {
         let small = lay("[x]", false);
         let big = lay("[a/b]", false);
-        assert!(big.rules() >= small.rules() + 3, "stem and two arms per bracket");
+        assert!(small.rules() >= 6, "stem and two arms per bracket");
+        assert!(big.rules() > small.rules(), "plus the fraction bar");
         let inner = lay("a/b", false);
         assert!(big.asc + big.desc >= inner.asc + inner.desc);
     }
