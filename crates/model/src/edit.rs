@@ -205,6 +205,7 @@ pub fn format(body: &mut TextBody, a: Pos, b: Pos, f: &dyn Fn(&mut RunProps)) {
         return;
     }
     let (s, e) = order(clamp(body, a), clamp(body, b));
+    let (s, e) = if s == e { (s, e) } else { (snap_math(body, s, false), snap_math(body, e, true)) };
     for pi in s.0..=e.0 {
         let Some(p) = body.paragraphs.get_mut(pi) else { continue };
         let from = if pi == s.0 { s.1 } else { 0 };
@@ -239,6 +240,8 @@ pub fn format_all(body: &mut TextBody, f: &dyn Fn(&mut RunProps)) {
 /// The text between two positions (`\n` between paragraphs).
 pub fn text_range(body: &TextBody, a: Pos, b: Pos) -> String {
     let (s, e) = order(clamp(body, a), clamp(body, b));
+    // Like delete: a range touching an equation takes the whole equation.
+    let (s, e) = if s == e { (s, e) } else { (snap_math(body, s, false), snap_math(body, e, true)) };
     let mut out = String::new();
     for pi in s.0..=e.0 {
         let Some(p) = body.paragraphs.get(pi) else { continue };
@@ -256,6 +259,7 @@ pub fn text_range(body: &TextBody, a: Pos, b: Pos) -> String {
 /// A formatted copy of the range.
 pub fn slice(body: &TextBody, a: Pos, b: Pos) -> TextBody {
     let (s, e) = order(clamp(body, a), clamp(body, b));
+    let (s, e) = if s == e { (s, e) } else { (snap_math(body, s, false), snap_math(body, e, true)) };
     let mut out = TextBody { body: body.body.clone(), list_style: body.list_style.clone(), paragraphs: vec![] };
     for pi in s.0..=e.0 {
         let Some(p) = body.paragraphs.get(pi) else { continue };
@@ -558,5 +562,29 @@ mod tests {
         let b = with_math();
         assert_eq!(char_move(&b, (0, 4), true), (0, 7));
         assert_eq!(char_move(&b, (0, 4), false), (0, 2));
+    }
+
+    #[test]
+    fn math_run_is_atomic_for_copy_cut_and_format() {
+        // Partial selection inside the equation (offsets 4..5 of "ab|x=1/2|cd").
+        let b = with_math();
+        assert_eq!(text_range(&b, (0, 4), (0, 5)), "x=1/2");
+        let s = slice(&b, (0, 4), (0, 5));
+        assert_eq!(s.text(), "x=1/2");
+        assert!(matches!(s.paragraphs[0].runs[0].kind, RunKind::Math { .. }));
+        // Cut = copy + delete: the clipboard keeps the equation.
+        let mut c = with_math();
+        delete(&mut c, (0, 4), (0, 5));
+        assert_eq!(c.text(), "abcd");
+        // Paste puts it back.
+        insert_body(&mut c, (0, 2), &s);
+        assert_eq!(c.text(), "abx=1/2cd");
+        assert!(c.paragraphs[0].runs.iter().any(|r| matches!(r.kind, RunKind::Math { .. })));
+        // Formatting a partial selection formats the whole equation, never splits it.
+        let mut f = with_math();
+        format(&mut f, (0, 4), (0, 5), &|p| p.bold = Some(true));
+        let m = f.paragraphs[0].runs.iter().find(|r| matches!(r.kind, RunKind::Math { .. }));
+        assert!(m.is_some_and(|r| r.text == "x=1/2" && r.props.bold == Some(true)));
+        assert_eq!(f.text(), "abx=1/2cd");
     }
 }
