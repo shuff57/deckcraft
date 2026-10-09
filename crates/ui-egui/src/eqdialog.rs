@@ -16,7 +16,10 @@ use crate::{SlideApp, textures};
 /// Widest preview, in points.
 const PREVIEW_W: f32 = 540.0;
 /// Tallest preview, in points.
-const PREVIEW_H: f32 = 170.0;
+const PREVIEW_H: f32 = 110.0;
+/// Height of the slot list: exactly this many rows, so no row is ever cut in half.
+const SLOT_ROWS: usize = 4;
+const SLOT_ROW_H: f32 = 26.0;
 /// Render scale of the preview (pixels per point).
 const PREVIEW_SCALE: f64 = 2.0;
 /// Most slot fields shown (a huge pasted matrix stays usable through the linear field).
@@ -135,7 +138,8 @@ fn render_preview(omml: &str) -> Option<deckcraft_render::Image> {
 
 fn preview(ui: &mut Ui, st: &mut EqState) {
     // Blanks inside structures show as empty boxes.
-    let omml = to_omml(&eqedit::with_placeholders(&st.math));
+    let active = if st.in_linear { None } else { st.focus };
+    let omml = to_omml(&eqedit::with_active(&st.math, active));
     if st.preview.as_ref().is_none_or(|(o, _)| *o != omml) {
         let tex = if st.is_blank() {
             None
@@ -151,19 +155,19 @@ fn preview(ui: &mut Ui, st: &mut EqState) {
     let t = Tokens::get(ui.ctx());
     egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, t.border)).inner_margin(6.0).show(ui, |ui| {
         // Fixed height: a justified layout would otherwise grow to the whole window.
-        ui.set_min_size(vec2(PREVIEW_W, 64.0));
-        ui.set_max_height(PREVIEW_H);
+        ui.set_min_size(vec2(PREVIEW_W, PREVIEW_H));
+        ui.set_max_size(vec2(PREVIEW_W, PREVIEW_H));
         match st.preview.as_ref().and_then(|(_, t)| t.as_ref()) {
             Some((tex, px)) => {
                 let (w, h) = (px[0] as f32 / PREVIEW_SCALE as f32, px[1] as f32 / PREVIEW_SCALE as f32);
                 let k = (PREVIEW_W / w.max(1.0)).min(PREVIEW_H / h.max(1.0)).min(1.0);
                 let size = vec2(w * k, h * k);
-                ui.allocate_ui_with_layout(vec2(PREVIEW_W, size.y.max(64.0)), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                ui.allocate_ui_with_layout(vec2(PREVIEW_W, PREVIEW_H), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                     ui.image((tex.id(), size))
                 });
             }
             None => {
-                ui.allocate_ui_with_layout(vec2(PREVIEW_W, 64.0), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+                ui.allocate_ui_with_layout(vec2(PREVIEW_W, PREVIEW_H), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                     ui.label(egui::RichText::new("Choose a structure or type an equation").color(Color32::GRAY))
                 });
             }
@@ -270,20 +274,26 @@ fn keep_tab(ui: &Ui, id: egui::Id) {
 fn slot_fields(ui: &mut Ui, st: &mut EqState) {
     let all = eqedit::slots(&mut st.math);
     // A blank equation has nothing to map yet; the linear field is where typing starts.
+    let t = Tokens::get(ui.ctx());
+    let list_h = SLOT_ROWS as f32 * SLOT_ROW_H;
     if all.is_empty() || st.is_blank() && all.len() == 1 {
+        // Same height as the filled list, so the dialog never changes size.
+        ui.allocate_ui_with_layout(vec2(PREVIEW_W, list_h), egui::Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
+            ui.label(egui::RichText::new("Fields of the equation appear here; Tab moves between them.").color(t.text_dim))
+        });
         return;
     }
-    let t = Tokens::get(ui.ctx());
     let count = all.len().min(MAX_SLOT_FIELDS);
     let mut edited: Vec<(usize, String)> = vec![];
     let mut hop: Option<usize> = None;
-    egui::ScrollArea::vertical().id_salt("eq-slots").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("eq-slots").min_scrolled_height(list_h).max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         for (i, slot) in all.iter().enumerate().take(MAX_SLOT_FIELDS) {
             let mut text = slot.text.clone();
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), SLOT_ROW_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let hot = st.focus == Some(i);
                 let label = egui::RichText::new(&slot.label).color(if hot { t.accent } else { t.text_dim });
-                ui.add_sized(vec2(170.0, 20.0), egui::Label::new(label).truncate());
+                ui.add_sized(vec2(240.0, 20.0), egui::Label::new(label).truncate()).on_hover_text(&slot.label);
                 let id = egui::Id::new(("eq-slot", i));
                 // Right at the end of a field (Left at the start) steps out into the next
                 // (previous) slot, so a structure is left without reaching for Tab.
@@ -296,10 +306,11 @@ fn slot_fields(ui: &mut Ui, st: &mut EqState) {
                         hop = i.checked_sub(1);
                     }
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(340.0).font(theme::font(14.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(270.0).font(theme::font(14.0)));
                 keep_tab(ui, id);
                 if st.want_focus == Some(i) {
                     r.request_focus();
+                    r.scroll_to_me(None);
                     // Land the caret after the text, ready to type.
                     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
                     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
@@ -377,9 +388,12 @@ pub fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
     if ui.checkbox(&mut display, "Display on its own line").changed() {
         st.math.para = display;
     }
-    if let Some(e) = &st.error {
-        ui.colored_label(Tokens::get(ui.ctx()).accent, e);
-    }
+    // One line is always reserved for the error, so showing it does not move the buttons.
+    ui.allocate_ui_with_layout(vec2(PREVIEW_W, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if let Some(e) = &st.error {
+            ui.colored_label(Tokens::get(ui.ctx()).accent, e);
+        }
+    });
 
     let editing = st.target.is_some();
     let (ok, cancel) = buttons(ui, if editing { "Update" } else { "Insert" });

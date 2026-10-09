@@ -246,8 +246,36 @@ pub fn with_placeholders(m: &Math) -> Math {
     out
 }
 
+/// The preview tree with the active slot drawn inside a frame, so you can see where the next
+/// keystroke lands. An empty active slot shows as a framed empty box.
+pub fn with_active(m: &Math, active: Option<usize>) -> Math {
+    let mut out = m.clone();
+    if let Some(n) = active {
+        let mut k = 0;
+        walk(&mut out, &mut |_, seq, i| {
+            if k == n {
+                if let Some(slot) = seq.get_mut(i) {
+                    let t = leaf_text(slot).cloned().unwrap_or_default();
+                    let t = if t.is_empty() { "\u{25A1}".to_string() } else { t };
+                    *slot = Node::Boxed { border: true, body: vec![Node::Text(t)] };
+                }
+                return true;
+            }
+            k += 1;
+            false
+        });
+    }
+    with_placeholders(&out)
+}
+
+/// Typing `-` gives the real minus sign, the same as the linear field does.
+fn typographic(text: &str) -> String {
+    text.replace('-', "\u{2212}")
+}
+
 /// Replace the text of slot `n`. False when there is no such slot.
 pub fn set_slot(m: &mut Math, n: usize, text: &str) -> bool {
+    let text = &typographic(text);
     let mut k = 0;
     let mut done = false;
     walk(m, &mut |_, seq, i| {
@@ -524,6 +552,20 @@ mod tests {
         l.dedup();
         assert_eq!(l.len(), n, "{s:?}");
         assert!(s.iter().any(|x| x.label.contains("after fraction")));
+    }
+
+    #[test]
+    fn active_slot_is_framed_and_hyphen_becomes_minus() {
+        let mut m = blank();
+        insert_template(&mut m, None, &t("frac"));
+        set_slot(&mut m, 0, "a-b");
+        assert!(to_linear(&m).contains('\u{2212}') && !to_linear(&m).contains('-'));
+        let p = with_active(&m, Some(1));
+        let mut q = p.clone();
+        assert!(format!("{:?}", q.body).contains("Boxed"));
+        // The active frame never changes the editing tree, and no focus means no frame.
+        assert!(!format!("{:?}", with_active(&m, None).body).contains("Boxed"));
+        assert_eq!(slots(&mut m).len(), slots(&mut q).len());
     }
 
     #[test]

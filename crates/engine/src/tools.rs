@@ -1287,6 +1287,13 @@ fn math_run_at(st: &crate::DocState, sh: &Shape, p: Point) -> Option<(usize, usi
     if !body.paragraphs.iter().any(|q| q.runs.iter().any(|r| matches!(r.kind, RunKind::Math { .. }))) {
         return None;
     }
+    // A box that holds nothing but one equation is that equation: any point in it opens the editor.
+    if let [q] = body.paragraphs.as_slice()
+        && let [r] = q.runs.as_slice()
+        && matches!(r.kind, RunKind::Math { .. })
+    {
+        return Some((0, 0));
+    }
     let x = xfrm_of(&st.doc, &st.selection, sh);
     let local = x.affine().inverse() * p;
     let t = TextSel { shape: sh.id, ..Default::default() };
@@ -1398,11 +1405,12 @@ mod tests {
             s.ui_requests,
             vec![crate::UiRequest::Dialog { id: "equation".into(), params: json!({"edit": true, "id": id, "paragraph": 0, "run": 0}) }]
         );
-        // Far to the right of the equation, still in the box: no dialog.
+        // Blank padding of a box that holds only the equation opens it too.
         s.ui_requests.clear();
         s.execute("edit.select", &json!({"ids": [id]})).unwrap();
         let far = x.affine() * Point::new(x1 + 120.0, (top + bottom) / 2.0);
         dbl(&mut s, far.x, far.y);
-        assert!(s.ui_requests.iter().all(|r| !matches!(r, crate::UiRequest::Dialog { .. })));
+        assert_eq!(s.ui_requests.len(), 1);
+        assert!(matches!(s.ui_requests[0], crate::UiRequest::Dialog { .. }));
     }
 }
