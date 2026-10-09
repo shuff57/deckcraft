@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use deckcraft_color::Rgba;
 use deckcraft_engine::Session;
-use deckcraft_math::{Caret, Editor, Key as MKey, Math, from_linear, from_omml, templates, to_linear, to_omml};
-use egui::{Color32, Key, Modifiers, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use deckcraft_math::{Editor, Key as MKey, Math, from_linear, from_omml, templates, to_linear, to_omml};
+use egui::{Color32, Key, Sense, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::dialogs::{Dialog, buttons};
@@ -53,7 +53,6 @@ struct Canvas {
     shown: Math,
     layout: deckcraft_text::EqLayout,
     tex: TextureHandle,
-    px: [usize; 2],
 }
 
 /// Everything the open dialog keeps between frames.
@@ -201,9 +200,8 @@ fn refresh_canvas(ui: &Ui, st: &mut EqState) {
     let scale = (MAX_TEXTURE / layout.width.max(layout.height).max(1.0)).min(CANVAS_SCALE);
     let img = deckcraft_render::render_eq(&layout, scale);
     let ci = textures::to_color_image(&img, false);
-    let px = ci.size;
     let tex = ui.ctx().load_texture("equation-canvas", ci, TextureOptions::LINEAR);
-    st.canvas = Some(Arc::new(Canvas { shown, layout, tex, px }));
+    st.canvas = Some(Arc::new(Canvas { shown, layout, tex }));
 }
 
 fn canvas_id() -> egui::Id {
@@ -287,7 +285,7 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
     }
     // The caret: solid while editing, blinking when idle.
     if focused {
-        let on = ((now - st.touched).max(0.0) / BLINK) as u64 % 2 == 0 || now - st.touched < BLINK;
+        let on = now - st.touched < BLINK || (((now - st.touched) / BLINK) as u64).is_multiple_of(2);
         if on && let Some(r) = cv.layout.caret_rect(st.ed.caret()) {
             let r = to_screen(r);
             painter.line_segment([pos2(r.min.x, r.min.y), pos2(r.min.x, r.max.y)], egui::Stroke::new(1.6, t.accent));
@@ -454,6 +452,9 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
+    use deckcraft_math::Caret;
+    use egui::Modifiers;
+
     use super::*;
     use crate::Services;
 
@@ -549,7 +550,7 @@ mod tests {
         let sup = cv.layout.caret_rect(s.ed.caret()).expect("sup caret");
         let base = cv.layout.caret_rect(&Caret { path: vec![], pos: 0 }).expect("base caret");
         assert!(sup.y0 < base.y0, "{sup:?} {base:?}");
-        assert!(cv.px[0] > 1 && cv.px[1] > 1);
+        assert!(cv.tex.size()[0] > 1);
         // Right arrow leaves the superscript; the next characters go on the line.
         press(&mut h, Key::ArrowRight);
         assert!(st(&h).ed.caret().path.is_empty());

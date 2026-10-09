@@ -1229,7 +1229,13 @@ impl EqLayout {
                 None => true,
                 Some((b, bd)) => {
                     let (near, bnear) = (d <= NEAR, bd <= NEAR);
-                    if near && bnear { g.path.len() > b.path.len() } else if near != bnear { near } else { d < bd }
+                    if near && bnear {
+                        g.path.len() > b.path.len()
+                    } else if near != bnear {
+                        near
+                    } else {
+                        d < bd
+                    }
                 }
             };
             if better {
@@ -1237,12 +1243,7 @@ impl EqLayout {
             }
         }
         let Some((g, _)) = best else { return deckcraft_math::Caret::default() };
-        let pos = g
-            .xs
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
-            .map_or(0, |(i, _)| i);
+        let pos = g.xs.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |(i, _)| i);
         deckcraft_math::Caret { path: g.path.clone(), pos }
     }
 }
@@ -1526,7 +1527,13 @@ mod tests {
                     let c = deckcraft_math::Caret { path: path.clone(), pos };
                     let r = l.caret_rect(&c).unwrap_or_else(|| panic!("{}: no rect for {c:?}", t.id));
                     assert!(r.x0.is_finite() && r.y1 > r.y0, "{}: {r:?}", t.id);
-                    assert!(r.x0 >= -0.5 && r.x0 <= l.width + 0.5 && r.y0 >= -0.5 && r.y1 <= l.height + 0.5, "{}: {c:?} {r:?} in {}x{}", t.id, l.width, l.height);
+                    assert!(
+                        r.x0 >= -0.5 && r.x0 <= l.width + 0.5 && r.y0 >= -0.5 && r.y1 <= l.height + 0.5,
+                        "{}: {c:?} {r:?} in {}x{}",
+                        t.id,
+                        l.width,
+                        l.height
+                    );
                     assert!(r.x0 >= last_x - 1e-6, "{}: carets run left to right in {path:?}", t.id);
                     last_x = r.x0;
                 }
