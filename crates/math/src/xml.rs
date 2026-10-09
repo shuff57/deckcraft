@@ -69,11 +69,24 @@ pub fn clean(s: &str) -> String {
 }
 
 pub fn escape(s: &str, out: &mut String) {
+    esc_into(s, out, false)
+}
+
+/// Attribute values: tab, CR and LF are written as character references, since a conforming
+/// parser normalises literal ones to a space.
+pub fn escape_attr(s: &str, out: &mut String) {
+    esc_into(s, out, true)
+}
+
+fn esc_into(s: &str, out: &mut String, attr: bool) {
     for c in s.chars() {
         if !xml_ok(c) {
             continue;
         }
         match c {
+            '\r' => out.push_str("&#13;"),
+            '\n' if attr => out.push_str("&#10;"),
+            '\t' if attr => out.push_str("&#9;"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -83,9 +96,20 @@ pub fn escape(s: &str, out: &mut String) {
     }
 }
 
+/// A name a conforming parser accepts: at most one colon, both parts non-empty NCNames.
+fn valid_name(n: &str) -> bool {
+    let mut parts = n.split(':');
+    let ok = |p: &str| {
+        let mut cs = p.chars();
+        cs.next().is_some_and(|c| c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let (a, b, c) = (parts.next(), parts.next(), parts.next());
+    c.is_none() && a.is_some_and(ok) && b.is_none_or(ok)
+}
+
 /// Serialise an element (with inherited namespace declarations it does not declare itself).
 pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
-    if depth > XML_DEPTH + 4 {
+    if depth > XML_DEPTH + 4 || !valid_name(&e.name) {
         return;
     }
     out.push('<');
@@ -96,16 +120,16 @@ pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
                 out.push(' ');
                 out.push_str(k);
                 out.push_str("=\"");
-                escape(v, out);
+                escape_attr(v, out);
                 out.push('"');
             }
         }
     }
-    for (k, v) in &e.attrs {
+    for (k, v) in e.attrs.iter().filter(|(k, _)| valid_name(k)) {
         out.push(' ');
         out.push_str(k);
         out.push_str("=\"");
-        escape(v, out);
+        escape_attr(v, out);
         out.push('"');
     }
     if e.children.is_empty() {

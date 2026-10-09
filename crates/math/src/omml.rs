@@ -251,37 +251,33 @@ fn convert_el(e: &XEl, out: &mut Seq) {
         "func" => {
             let fname = child(e, "fName");
             let runs_only = fname.is_some_and(|f| f.els().all(|c| is_math(c) && c.local() == "r"));
-            let name = seq_of(e, "fName");
-            let bare: Seq = name.iter().map(|n| n.bare().clone()).collect();
-            match plain_text(&bare).filter(|_| runs_only) {
-                Some(n) => {
-                    let n = n.trim().to_string();
-                    // Keep the name run verbatim when it is not what the writer would produce
-                    // (PowerPoint puts `m:sty p` and an `a:rPr` there).
-                    let mut gen_run = String::new();
-                    run(&mut gen_run, &n, Some(Style::Plain), &Extra::default(), false);
-                    let mut raw_runs = String::new();
-                    if let Some(f) = fname {
-                        for c in f.els() {
-                            raw_runs.push_str(&extra_xml(c));
-                        }
-                    }
-                    let raw_runs = raw_runs.replace(&format!(" xmlns:m=\"{OMML_NS}\""), "");
-                    let mut pr = extra_pr(e, &[]);
-                    sort_pr(&mut pr, "funcPr");
-                    let side = if raw_runs == gen_run { vec![] } else { vec![raw_runs] };
-                    let node = Node::Func { name: n, body: seq_of(e, "e") };
-                    if pr.is_empty() && side.is_empty() {
-                        out.push(node);
-                    } else {
-                        out.push(Node::Props { extra: Extra { pr, side }, node: Box::new(node) });
-                    }
+            let nseq = seq_of(e, "fName");
+            let bare: Seq = nseq.iter().map(|n| n.bare().clone()).collect();
+            let plain = plain_text(&bare).filter(|_| runs_only);
+            // A structured name (Word writes `lim` as a limLow, `log_b` as a sSub) keeps its XML
+            // verbatim next to a linear-text name, so the func wrapper survives.
+            let structured = plain.is_none();
+            let n = match plain {
+                Some(n) => n.trim().to_string(),
+                None => crate::to_linear(&Math::new(nseq)).trim().to_string(),
+            };
+            let mut gen_run = String::new();
+            run(&mut gen_run, &n, Some(Style::Plain), &Extra::default(), false);
+            let mut raw_runs = String::new();
+            if let Some(f) = fname {
+                for c in f.els() {
+                    raw_runs.push_str(&extra_xml(c));
                 }
-                // A structured name (Word writes `lim` as a limLow here): keep it, then the body.
-                None => {
-                    out.extend(name);
-                    out.extend(seq_of(e, "e"));
-                }
+            }
+            let raw_runs = raw_runs.replace(&format!(" xmlns:m=\"{OMML_NS}\""), "");
+            let mut pr = extra_pr(e, &[]);
+            sort_pr(&mut pr, "funcPr");
+            let side = if raw_runs == gen_run && !structured { vec![] } else { vec![raw_runs] };
+            let node = Node::Func { name: n, body: seq_of(e, "e") };
+            if pr.is_empty() && side.is_empty() {
+                out.push(node);
+            } else {
+                out.push(Node::Props { extra: Extra { pr, side }, node: Box::new(node) });
             }
         }
         "acc" => {
@@ -373,7 +369,7 @@ fn val_s(tag: &str, v: &str) -> (String, String) {
     out.push_str("<m:");
     out.push_str(tag);
     out.push_str(" m:val=\"");
-    xml::escape(v, &mut out);
+    xml::escape_attr(v, &mut out);
     out.push_str("\"/>");
     (tag.to_string(), out)
 }
@@ -404,10 +400,12 @@ fn pr(out: &mut String, tag: &str, generated: Vec<(String, String)>, x: &Extra, 
     out.push('>');
 }
 
-fn esc(s: &str) -> String {
-    let mut o = String::new();
-    xml::escape(s, &mut o);
-    o
+/// True while the verbatim `m:fName` content still stands for `name` (as plain text or as the
+/// linear form of its structure).
+fn name_matches(raw: &str, name: &str) -> bool {
+    let m = from_omml(&format!("<m:oMath>{raw}</m:oMath>"));
+    let bare: Seq = m.body.iter().map(|n| n.bare().clone()).collect();
+    plain_text(&bare).is_some_and(|t| t.trim() == name) || crate::to_linear(&m).trim() == name
 }
 
 fn run(out: &mut String, text: &str, style: Option<Style>, x: &Extra, force: bool) {
@@ -443,7 +441,7 @@ fn wrap(out: &mut String, tag: &str, s: &[Node], depth: usize) {
 }
 
 fn write_seq(out: &mut String, s: &[Node], depth: usize) {
-    if depth > crate::MAX_DEPTH {
+    if depth > crate::XML_DEPTH {
         return;
     }
     for n in s {
@@ -541,7 +539,7 @@ fn write_node(out: &mut String, n: &Node, depth: usize, x: &Extra) {
         Node::Delim { open: o, close: c, sep, items } => {
             open(out, "d");
             let mut pre = vec![val_s("begChr", o)];
-            if items.len() > 1 {
+            if items.len() > 1 || sep != "|" {
                 pre.push(val_s("sepChr", sep));
             }
             pre.push(val_s("endChr", c));
@@ -572,7 +570,7 @@ fn write_node(out: &mut String, n: &Node, depth: usize, x: &Extra) {
             open(out, "fName");
             match x.side.first() {
                 // Verbatim name run, valid only while it still carries the name.
-                Some(raw) if raw.contains(&esc(name)) => out.push_str(raw),
+                Some(raw) if name_matches(raw, name) => out.push_str(raw),
                 _ => run(out, name, Some(Style::Plain), &Extra::default(), false),
             }
             close(out, "fName");

@@ -128,9 +128,63 @@ fn omml_word_lim_is_a_limit_not_raw() {
         r#"<m:oMath xmlns:m="{NS}"><m:func><m:fName><m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e><m:lim><m:r><m:t>n</m:t></m:r></m:lim></m:limLow></m:fName><m:e><m:r><m:t>a</m:t></m:r></m:e></m:func></m:oMath>"#
     );
     let g = from_omml(&f);
-    assert_eq!(g.body.len(), 2);
-    assert!(matches!(g.body[0], Node::Limit { .. }));
-    assert_eq!(g.body[1], Node::Text("a".into()));
+    assert_eq!(g.body.len(), 1);
+    assert!(matches!(g.body[0].bare(), Node::Func { .. }));
+    let out = to_omml(&g);
+    assert!(out.contains("<m:func>") && out.contains("<m:limLow>"), "{out}");
+    assert_eq!(from_omml(&out), g);
+    assert_eq!(to_omml(&from_omml(&out)), out);
+}
+
+#[test]
+fn omml_func_with_subscripted_name_keeps_wrapper() {
+    let f = format!(
+        r#"<m:oMath xmlns:m="{NS}"><m:func><m:fName><m:sSub><m:e><m:r><m:t>log</m:t></m:r></m:e><m:sub><m:r><m:t>2</m:t></m:r></m:sub></m:sSub></m:fName><m:e><m:r><m:t>x</m:t></m:r></m:e></m:func></m:oMath>"#
+    );
+    let g = from_omml(&f);
+    let out = to_omml(&g);
+    assert!(out.contains("<m:func><m:fName><m:sSub>"), "{out}");
+    assert_eq!(from_omml(&out), g);
+}
+
+#[test]
+fn omml_idempotence_corner_cases() {
+    let cases = [
+        format!(r#"<m:oMath xmlns:m="{NS}"><m:d><m:dPr><m:sepChr m:val=";"/></m:dPr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:d></m:oMath>"#),
+        format!(
+            r#"<m:oMath xmlns:m="{NS}"><m:func><m:fName><m:r><m:t>lim</m:t></m:r><m:r><m:t>  lead</m:t></m:r></m:fName><m:e><m:r><m:t>x</m:t></m:r></m:e></m:func></m:oMath>"#
+        ),
+        format!(r#"<m:oMath xmlns:m="{NS}"><x:foo xmlns:x="urn:x" a="p&#10;q&#9;r">t&#13;u</x:foo></m:oMath>"#),
+    ];
+    for c in &cases {
+        let a = from_omml(c);
+        let out = to_omml(&a);
+        assert_eq!(from_omml(&out), a, "{out}");
+        assert_eq!(to_omml(&from_omml(&out)), out);
+    }
+    let out = to_omml(&from_omml(&cases[2]));
+    assert!(out.contains("&#10;") && out.contains("&#9;") && out.contains("&#13;"), "{out}");
+}
+
+#[test]
+fn omml_deep_nesting_is_idempotent_and_ill_formed_names_are_not_emitted() {
+    for depth in [30usize, 50, 51, 60] {
+        let mut s = format!(r#"<m:oMath xmlns:m="{NS}">"#);
+        for _ in 0..depth {
+            s.push_str("<m:sSup><m:e>");
+        }
+        s.push_str("<m:r><m:t>x</m:t></m:r>");
+        for _ in 0..depth {
+            s.push_str("</m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>");
+        }
+        s.push_str("</m:oMath>");
+        let a = from_omml(&s);
+        let out = to_omml(&a);
+        assert_eq!(from_omml(&out), a, "depth {depth}");
+    }
+    let bad = format!(r#"<m:oMath xmlns:m="{NS}"><m:growm:val="1"/><m:r><m:t>x</m:t></m:r></m:oMath>"#);
+    let out = to_omml(&from_omml(&bad));
+    assert!(!out.contains("growm:val"), "{out}");
 }
 
 #[test]
