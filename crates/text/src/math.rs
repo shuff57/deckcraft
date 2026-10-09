@@ -477,7 +477,7 @@ impl Lay {
                     } else if integral {
                         1.6
                     } else {
-                        1.45
+                        1.75
                     };
                 let ob = self.stretch(*op, opsz * 0.85, opsz);
                 let sb = sub.as_ref().map(|s| self.seq_in(s, st.script(), depth));
@@ -579,7 +579,7 @@ impl Lay {
         let display = st == St::Display;
         // TeX keeps 3 rule widths between the bar and the nearest ink in every style, so a radical
         // or a nested fraction in a numerator / denominator never touches the bar.
-        let gap_min = if display { 3.0 * t } else { (3.0 * t).max(0.14 * sz) };
+        let gap_min = if display { 3.0 * t } else { (3.0 * t).max(0.10 * sz) };
         let num_shift = if display { 0.677 } else { 0.394 } * sz;
         let den_shift = if display { 0.686 } else { 0.345 } * sz;
         let up = num_shift.max(axis + t / 2.0 + gap_min + num.desc);
@@ -597,8 +597,9 @@ impl Lay {
 
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = 0.045 * sz;
-        let bar_top = body.asc + 0.1 * sz + t;
-        let total = bar_top + body.desc;
+        // TeX clearance under the bar, so nested bars stay visibly apart.
+        let bar_top = body.asc + 0.17 * sz + t;
+        let total = bar_top + body.desc + 0.04 * sz;
         let c = '\u{221A}';
         let face = self.pick(Var::Upright, c);
         let gid = face.glyph_for(c);
@@ -686,7 +687,7 @@ impl Lay {
     /// Limits centred over and under a base (display-style big operators, `limLow`/`limUpp`).
     fn limits(&self, base: MathBox, below: Option<MathBox>, above: Option<MathBox>, sz: f64) -> MathBox {
         // Big-operator spacing: the limits sit close to the operator's ink.
-        let gap = 0.06 * sz;
+        let gap = 0.12 * sz;
         let w = base.w.max(below.as_ref().map(|b| b.w).unwrap_or(0.0)).max(above.as_ref().map(|b| b.w).unwrap_or(0.0));
         let (bw, basc, bdesc) = (base.w, base.asc, base.desc);
         let mut out = MathBox::default();
@@ -801,7 +802,7 @@ impl Lay {
             }
             row_h.push((a, d));
         }
-        let col_gap = 1.0 * sz;
+        let col_gap = 0.7 * sz;
         let row_gap = 0.2 * sz;
         let total: f64 = row_h.iter().map(|(a, d)| a + d).sum::<f64>() + row_gap * row_h.len().saturating_sub(1) as f64;
         let mut out = MathBox::default();
@@ -869,19 +870,19 @@ pub(crate) fn layout_math(m: &Math, base: &FontFace, size: f64, bold: bool, disp
     lay.seq(&m.body, st, 0)
 }
 
-type Key = (String, u32, u64, bool);
+type Key = (String, u32, u64, bool, bool);
 static CACHE: Mutex<Option<HashMap<Key, Arc<MathBox>>>> = Mutex::new(None);
 
 /// The laid-out box for an OMML equation, cached by (source, face, size, weight).
-pub(crate) fn layout_math_cached(omml: &str, base: &Arc<FontFace>, size: f64, bold: bool) -> Arc<MathBox> {
-    let key: Key = (omml.to_string(), base.id(), size.to_bits(), bold);
+pub(crate) fn layout_math_cached(omml: &str, base: &Arc<FontFace>, size: f64, bold: bool, solo: bool) -> Arc<MathBox> {
+    let key: Key = (omml.to_string(), base.id(), size.to_bits(), bold, solo);
     if let Ok(g) = CACHE.lock()
         && let Some(hit) = g.as_ref().and_then(|c| c.get(&key))
     {
         return hit.clone();
     }
     let m = from_omml(omml);
-    let b = Arc::new(layout_math(&m, base, size, bold, m.para));
+    let b = Arc::new(layout_math(&m, base, size, bold, m.para || solo));
     if let Ok(mut g) = CACHE.lock() {
         let c = g.get_or_insert_with(HashMap::new);
         if c.len() >= CACHE_MAX {
@@ -1038,8 +1039,8 @@ mod tests {
     fn layout_cache_returns_the_same_box() {
         let o = deckcraft_math::to_omml(&from_linear("a^2+b^2"));
         let f = face();
-        let a = layout_math_cached(&o, &f, 24.0, false);
-        let b = layout_math_cached(&o, &f, 24.0, false);
+        let a = layout_math_cached(&o, &f, 24.0, false, false);
+        let b = layout_math_cached(&o, &f, 24.0, false, false);
         assert!(Arc::ptr_eq(&a, &b));
         assert!(cache_len() >= 1);
     }

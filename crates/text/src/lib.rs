@@ -321,6 +321,8 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
         faces.push(f.clone());
         faces.len() - 1
     };
+    // An equation alone in its paragraph is set in display style, like a displayed formula.
+    let solo = para.runs.iter().filter(|r| !r.text.is_empty() || matches!(r.kind, RunKind::Math { .. })).count() == 1;
     for run in &para.runs {
         let rp = resolve::run(ctx, shape, para, &run.props);
         let st = make_style(ctx, &rp, scale, opts.prompt_color);
@@ -330,7 +332,7 @@ fn shape_para(ctx: &Ctx, shape: &Shape, body: &TextBody, pi: usize, scale: f64, 
             let st = make_style(ctx, &rp, scale, opts.prompt_color);
             let n = run.char_len().max(1);
             let bold = rp.bold.unwrap_or(false);
-            let mbox = math::layout_math_cached(omml, &st.face, st.size, bold);
+            let mbox = math::layout_math_cached(omml, &st.face, st.size, bold, solo);
             let si = styles.len();
             let fi = face_index(&mut faces, &st.face);
             styles.push(st);
