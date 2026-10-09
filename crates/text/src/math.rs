@@ -146,8 +146,8 @@ impl St {
     fn factor(self) -> f64 {
         match self {
             St::Display | St::Text => 1.0,
-            St::Script => 0.7,
-            St::ScriptScript => 0.5,
+            St::Script => 0.72,
+            St::ScriptScript => 0.58,
         }
     }
     fn script(self) -> St {
@@ -204,8 +204,8 @@ fn classify(c: char) -> Class {
 fn gap(prev: Class, next: Class, script: bool) -> f64 {
     // A little tighter than TeX's 4/18 and 5/18 (the serif face has wide side bearings), and a
     // small space kept in script size so "1+x" in a script-size denominator does not run together.
-    let med = if script { 2.0 / 18.0 } else { 3.4 / 18.0 };
-    let thick = if script { 2.5 / 18.0 } else { 4.2 / 18.0 };
+    let med = if script { 3.0 / 18.0 } else { 4.0 / 18.0 };
+    let thick = if script { 3.6 / 18.0 } else { 5.0 / 18.0 };
     let thin = 3.0 / 18.0;
     match (prev, next) {
         (Class::None, _) => 0.0,
@@ -666,7 +666,7 @@ impl Lay {
         let display = st == St::Display;
         // TeX keeps 3 rule widths between the bar and the nearest ink in every style, so a radical
         // or a nested fraction in a numerator / denominator never touches the bar.
-        let gap_min = if display { (3.0 * t).max(0.15 * sz) } else { (3.0 * t).max(0.12 * sz) };
+        let gap_min = if display { (3.5 * t).max(0.2 * sz) } else { (3.5 * t).max(0.16 * sz) };
         let num_shift = if display { 0.677 } else { 0.394 } * sz;
         let den_shift = if display { 0.686 } else { 0.345 } * sz;
         let up = num_shift.max(axis + t / 2.0 + gap_min + num.desc);
@@ -685,7 +685,7 @@ impl Lay {
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = RULE * sz;
         // TeX clearance under the bar, so nested bars stay visibly apart.
-        let bar_top = body.asc + 0.19 * sz + t;
+        let bar_top = body.asc + 0.22 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
@@ -693,12 +693,12 @@ impl Lay {
         // The sign and its bar are one outline, so the hook, the strokes and the vinculum join
         // without seams: a short tick, a heavy down stroke, a light up stroke into the bar.
         let top = -bar_top;
-        let (ts, td) = (0.045 * sz, 0.10 * sz);
-        let hook_y = bottom - (0.36 * sz).min(total * 0.5);
+        let (ts, td) = (0.055 * sz, 0.125 * sz);
+        let hook_y = bottom - (0.5 * sz).min(total * 0.55);
         let c0 = (pre, hook_y + 0.03 * sz);
-        let c1 = (pre + 0.075 * sz, hook_y - 0.02 * sz);
-        let c2 = (c1.0 + 0.17 * sz, bottom - 0.01 * sz);
-        let dxu = 0.26 * sz + 0.09 * total.min(3.0 * sz);
+        let c1 = (pre + 0.1 * sz, hook_y - 0.03 * sz);
+        let c2 = (c1.0 + 0.22 * sz, bottom - 0.01 * sz);
+        let dxu = 0.3 * sz + 0.09 * total.min(3.0 * sz);
         let c3 = (c2.0 + dxu, top + t * 0.8);
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
@@ -799,7 +799,7 @@ impl Lay {
         match c {
             '\u{2211}' => {
                 w = 0.92 * h;
-                let (tb, ts, hz) = (0.075 * h, 0.075 * h, 0.15 * h);
+                let (tb, ts, hz) = (0.062 * h, 0.062 * h, 0.12 * h);
                 let m = 0.6 * w;
                 let slope = (m - hz) / (h / 2.0);
                 let xa = |y: f64| slope * y + hz;
@@ -807,15 +807,15 @@ impl Lay {
                 let pts = [
                     at(0.0, 0.0),
                     at(w, 0.0),
-                    at(w, 0.22 * h),
-                    at(w - ts, 0.22 * h),
+                    at(w, 0.17 * h),
+                    at(w - ts, 0.17 * h),
                     at(w - ts, tb),
                     at(xa(tb), tb),
                     at(m, h / 2.0),
                     at(xa(tb), h - tb),
                     at(w - ts, h - tb),
-                    at(w - ts, 0.78 * h),
-                    at(w, 0.78 * h),
+                    at(w - ts, 0.83 * h),
+                    at(w, 0.83 * h),
                     at(w, h),
                     at(0.0, h),
                     at(m - hz, h / 2.0),
@@ -856,8 +856,8 @@ impl Lay {
         match c {
             '(' | ')' => {
                 let open = c == '(';
-                let bulge = (0.1 * sz + 0.05 * target).min(0.26 * sz);
-                let thick = (0.062 * sz + 0.006 * target).min(0.085 * sz);
+                let bulge = (0.12 * sz + 0.06 * target).min(0.3 * sz);
+                let thick = (0.075 * sz + 0.008 * target).min(0.105 * sz);
                 let tip = 0.028 * sz;
                 let wid = bulge + tip;
                 let x = if open { pad + wid } else { pad };
