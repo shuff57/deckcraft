@@ -4,6 +4,7 @@
 use crate::{MAX_DEPTH, MAX_NODES};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone)]
 pub enum XNode {
@@ -17,7 +18,7 @@ pub struct XEl {
     pub name: String,
     pub attrs: Vec<(String, String)>,
     pub children: Vec<XNode>,
-    /// `xmlns` declarations in scope from ancestors (not including this element's own).
+    /// `xmlns` declarations from ancestors that this element's subtree actually uses (bounded).
     pub inherited_ns: Vec<(String, String)>,
 }
 
@@ -102,7 +103,7 @@ pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
     out.push('>');
 }
 
-fn start_el(b: &BytesStart, reader: &Reader<&[u8]>, inherited: Vec<(String, String)>) -> XEl {
+fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
     let name = String::from_utf8_lossy(b.name().as_ref()).into_owned();
     let mut attrs = vec![];
     for a in b.attributes().with_checks(false).flatten() {
@@ -111,7 +112,9 @@ fn start_el(b: &BytesStart, reader: &Reader<&[u8]>, inherited: Vec<(String, Stri
             a.decode_and_unescape_value(reader.decoder()).map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
         attrs.push((k, v));
     }
-    XEl { name, attrs, children: vec![], inherited_ns: inherited }
+    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![] };
+    cap_decls(&mut el);
+    el
 }
 
 fn push_text(p: &mut XEl, s: &str) {
@@ -125,17 +128,92 @@ fn push_text(p: &mut XEl, s: &str) {
     }
 }
 
-fn scope_of(stack: &[XEl]) -> Vec<(String, String)> {
-    let mut ns: Vec<(String, String)> = vec![];
-    for e in stack {
-        for (k, v) in e.inherited_ns.iter().chain(e.attrs.iter().filter(|(k, _)| k == "xmlns" || k.starts_with("xmlns:"))) {
-            if k == "xmlns" || k.starts_with("xmlns:") {
-                ns.retain(|(ek, _)| ek != k);
-                ns.push((k.clone(), v.clone()));
+/// Most `xmlns` declarations honoured on one element, and most distinct unbound prefixes tracked
+/// per subtree. Both bound the work and the size of hostile namespace input.
+const MAX_NS_DECLS: usize = 64;
+const MAX_UNBOUND: usize = 64;
+
+type Scope = HashMap<String, Vec<String>>;
+
+fn is_decl(k: &str) -> bool {
+    k == "xmlns" || k.starts_with("xmlns:")
+}
+
+/// Keep at most [`MAX_NS_DECLS`] namespace declarations on an element.
+fn cap_decls(el: &mut XEl) {
+    let mut seen = 0usize;
+    el.attrs.retain(|(k, _)| {
+        if is_decl(k) {
+            seen += 1;
+            seen <= MAX_NS_DECLS
+        } else {
+            true
+        }
+    });
+}
+
+/// Record the prefixes this element's own name and attributes use.
+fn note_uses(el: &XEl, unbound: &mut BTreeSet<String>) {
+    let mut add = |p: &str| {
+        if unbound.len() < MAX_UNBOUND || unbound.contains(p) {
+            unbound.insert(p.to_string());
+        }
+    };
+    match el.name.split_once(':') {
+        Some((p, _)) => add(&format!("xmlns:{p}")),
+        None => add("xmlns"),
+    }
+    for (k, _) in &el.attrs {
+        if is_decl(k) {
+            continue;
+        }
+        if let Some((p, _)) = k.split_once(':')
+            && p != "xml"
+        {
+            add(&format!("xmlns:{p}"));
+        }
+    }
+}
+
+fn enter(el: &XEl, scope: &mut Scope) {
+    for (k, v) in &el.attrs {
+        if is_decl(k) {
+            scope.entry(k.clone()).or_default().push(v.clone());
+        }
+    }
+}
+
+fn leave(el: &XEl, scope: &mut Scope) {
+    for (k, _) in &el.attrs {
+        if is_decl(k)
+            && let Some(v) = scope.get_mut(k)
+        {
+            v.pop();
+        }
+    }
+}
+
+/// Finish an element: names not declared within its own subtree are resolved against the scope
+/// of its ancestors (lazily, only for prefixes actually used) and the rest bubbles to the parent.
+fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Option<&mut BTreeSet<String>>) {
+    for (k, _) in &el.attrs {
+        if is_decl(k) {
+            unbound.remove(k.as_str());
+        }
+    }
+    // `scope` still holds this element's own declarations, which were just removed from `unbound`.
+    for k in &unbound {
+        if let Some(v) = scope.get(k).and_then(|v| v.last()) {
+            el.inherited_ns.push((k.clone(), v.clone()));
+        }
+    }
+    if let Some(p) = parent {
+        for k in unbound {
+            if p.len() < MAX_UNBOUND || p.contains(&k) {
+                p.insert(k);
             }
         }
     }
-    ns
 }
 
 /// Parse into a forest of top-level elements.
@@ -145,8 +223,13 @@ pub fn parse(xml: &str) -> Vec<XEl> {
     let mut roots: Vec<XEl> = vec![];
     let mut overflow = 0usize;
     let mut nodes = 0usize;
-    let close = |stack: &mut Vec<XEl>, roots: &mut Vec<XEl>| {
-        if let Some(el) = stack.pop() {
+    let mut unb: Vec<BTreeSet<String>> = vec![];
+    let mut scope: Scope = HashMap::new();
+    let close = |stack: &mut Vec<XEl>, unb: &mut Vec<BTreeSet<String>>, scope: &mut Scope, roots: &mut Vec<XEl>| {
+        if let Some(mut el) = stack.pop() {
+            let mine = unb.pop().unwrap_or_default();
+            finish(&mut el, mine, scope, unb.last_mut());
+            leave(&el, scope);
             match stack.last_mut() {
                 Some(p) => p.children.push(XNode::El(el)),
                 None => roots.push(el),
@@ -165,15 +248,22 @@ pub fn parse(xml: &str) -> Vec<XEl> {
                 if overflow > 0 || stack.len() >= MAX_DEPTH {
                     overflow += 1;
                 } else {
-                    let inh = scope_of(&stack);
-                    let el = start_el(&b, &reader, inh);
+                    let el = start_el(&b, &reader);
+                    enter(&el, &mut scope);
+                    let mut u = BTreeSet::new();
+                    note_uses(&el, &mut u);
+                    unb.push(u);
                     stack.push(el);
                 }
             }
             Event::Empty(b) => {
                 if overflow == 0 && stack.len() < MAX_DEPTH {
-                    let inh = scope_of(&stack);
-                    let el = start_el(&b, &reader, inh);
+                    let mut el = start_el(&b, &reader);
+                    enter(&el, &mut scope);
+                    let mut u = BTreeSet::new();
+                    note_uses(&el, &mut u);
+                    finish(&mut el, u, &scope, unb.last_mut());
+                    leave(&el, &mut scope);
                     match stack.last_mut() {
                         Some(p) => p.children.push(XNode::El(el)),
                         None => roots.push(el),
@@ -184,7 +274,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
                 if overflow > 0 {
                     overflow -= 1;
                 } else {
-                    close(&mut stack, &mut roots);
+                    close(&mut stack, &mut unb, &mut scope, &mut roots);
                 }
             }
             Event::Text(t) => {
@@ -226,7 +316,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
         }
     }
     while !stack.is_empty() {
-        close(&mut stack, &mut roots);
+        close(&mut stack, &mut unb, &mut scope, &mut roots);
     }
     roots
 }

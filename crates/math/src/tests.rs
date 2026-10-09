@@ -642,3 +642,28 @@ fn node_cap_bounds_huge_input() {
     assert!(chars > 1000 && chars <= MAX_NODES, "{chars}");
     let _ = to_omml(&m);
 }
+
+#[test]
+fn namespace_bomb_is_bounded() {
+    let mut x = String::from("<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"");
+    for i in 0..5000 {
+        x.push_str(&format!(" xmlns:n{i}=\"urn:{i}\""));
+    }
+    x.push('>');
+    for i in 0..5000 {
+        x.push_str(&format!("<n{i}:u/>"));
+    }
+    x.push_str("</m:oMath>");
+    let t = std::time::Instant::now();
+    let m = from_omml(&x);
+    let out = to_omml(&m);
+    assert!(t.elapsed().as_secs() < 5);
+    assert!(out.len() < 2_000_000, "{}", out.len());
+}
+
+#[test]
+fn raw_keeps_used_inherited_namespace_only() {
+    let x = r#"<m:oMath xmlns:m="M" xmlns:q="Q" xmlns:u="U"><q:thing a="1"/></m:oMath>"#;
+    let out = to_omml(&from_omml(x));
+    assert!(out.contains(r#"xmlns:q="Q""#) && !out.contains("xmlns:u="), "{out}");
+}
