@@ -301,6 +301,17 @@ impl Parser {
         Some(inner)
     }
 
+    /// `[a, b; c, d]`: a bracket group with a top-level `;` is a matrix.
+    fn bracket_grid(&mut self) -> bool {
+        if self.depth >= MAX_DEPTH || self.peek() != Some('[') {
+            return false;
+        }
+        match self.matching(self.pos, '[', ']') {
+            Some(m) => self.has_top_level(self.pos + 1, m, &[';']),
+            None => false,
+        }
+    }
+
     fn group(&mut self) -> Option<Seq> {
         self.group_with('(', ')')
     }
@@ -318,6 +329,12 @@ impl Parser {
                             push_text(&mut out, "(");
                         }
                     }
+                }
+                '[' if self.bracket_grid() => {
+                    let m = self.matching(self.pos, '[', ']').unwrap_or(self.pos);
+                    let rows = self.grid(self.pos + 1, m, ',', ';');
+                    self.pos = m + 1;
+                    out.push(Node::Delim { open: "[".into(), close: "]".into(), sep: "|".into(), items: vec![vec![Node::Matrix { rows }]] });
                 }
                 '[' => match self.group_with('[', ']') {
                     Some(inner) => out.push(Node::Delim { open: "[".into(), close: "]".into(), sep: "|".into(), items: vec![inner] }),
@@ -911,26 +928,50 @@ impl Parser {
         }
         let m = self.matching(self.pos, '(', ')')?;
         let (from, to) = (self.pos + 1, m);
+        // Typed form `matrix(a,b;c,d)`: when no `&`/`@` appears at top level, `,` splits
+        // cells and `;` splits rows.
+        let formal = self.has_top_level(from, to, &['&', '@']);
+        let (cs, rs) = if formal { ('&', '@') } else { (',', ';') };
+        let rows = self.grid(from, to, cs, rs);
+        self.pos = m + 1;
+        Some(Node::Matrix { rows })
+    }
+
+    /// True when one of `chars` occurs in `from..to` outside any bracket nesting.
+    fn has_top_level(&self, from: usize, to: usize, chars: &[char]) -> bool {
+        let mut depth = 0usize;
+        for i in from..to {
+            match self.c.get(i).copied() {
+                Some('(' | '[' | '{') => depth += 1,
+                Some(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                Some(c) if depth == 0 && chars.contains(&c) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Split `from..to` into rows (`rs`) of cells (`cs`) at bracket depth zero.
+    fn grid(&mut self, from: usize, to: usize, cs: char, rs: char) -> Vec<Vec<Seq>> {
         let mut rows: Vec<Vec<Seq>> = vec![];
         let mut row: Vec<Seq> = vec![];
         let (mut depth, mut start) = (0usize, from);
         for i in from..=to {
-            let ch = if i == to { '@' } else { *self.c.get(i)? };
+            let ch = if i == to { '\u{0}' } else { self.c.get(i).copied().unwrap_or('\u{0}') };
             match ch {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                '&' | '@' if depth == 0 => {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                c if depth == 0 && (c == cs || c == rs || i == to) => {
                     row.push(trim_seq(self.sub(start, i).seq()));
                     start = i + 1;
-                    if ch == '@' {
+                    if c != cs {
                         rows.push(std::mem::take(&mut row));
                     }
                 }
                 _ => {}
             }
         }
-        self.pos = m + 1;
-        Some(Node::Matrix { rows })
+        rows
     }
 
     /// `█(a@b)`: lines separated by `@` (cells within a line are concatenated).

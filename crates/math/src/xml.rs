@@ -27,6 +27,9 @@ pub struct XEl {
     /// True when the element is in the OMML namespace (by URI; an unbound `m` or empty prefix
     /// counts, so bare fragments without declarations still read).
     pub math: bool,
+    /// True when a needed inherited declaration was dropped to stay within the namespace byte
+    /// budgets; serialising this element would then not be well-formed, so it is not emitted.
+    pub ns_lost: bool,
 }
 
 impl XEl {
@@ -109,7 +112,7 @@ fn valid_name(n: &str) -> bool {
 
 /// Serialise an element (with inherited namespace declarations it does not declare itself).
 pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
-    if depth > XML_DEPTH + 4 || !valid_name(&e.name) {
+    if depth > XML_DEPTH + 4 || !valid_name(&e.name) || (with_inherited && e.ns_lost) {
         return;
     }
     out.push('<');
@@ -157,7 +160,7 @@ fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
             a.decode_and_unescape_value(reader.decoder()).map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
         attrs.push((k, clean(&v)));
     }
-    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![], math: false };
+    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![], math: false, ns_lost: false };
     cap_decls(&mut el);
     el
 }
@@ -178,6 +181,9 @@ fn push_text(p: &mut XEl, s: &str) {
 /// per subtree. Both bound the work and the size of hostile namespace input.
 const MAX_NS_DECLS: usize = 64;
 const MAX_UNBOUND: usize = 64;
+/// Bytes of inherited declarations copied onto one element, and onto all elements of a document.
+const MAX_INHERIT_ELEM: usize = 8 * 1024;
+const MAX_INHERIT_DOC: usize = 256 * 1024;
 
 type Scope = HashMap<String, Vec<String>>;
 
@@ -253,15 +259,23 @@ fn leave(el: &XEl, scope: &mut Scope) {
 
 /// Finish an element: names not declared within its own subtree are resolved against the scope
 /// of its ancestors (lazily, only for prefixes actually used) and the rest bubbles to the parent.
-fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Option<&mut BTreeSet<String>>) {
+fn finish(el: &mut XEl, mut unbound: BTreeSet<String>, scope: &Scope, parent: Option<&mut BTreeSet<String>>, budget: &mut usize) {
     for (k, _) in &el.attrs {
         if is_decl(k) {
             unbound.remove(k.as_str());
         }
     }
     // `scope` still holds this element's own declarations, which were just removed from `unbound`.
+    let mut used = 0usize;
     for k in &unbound {
         if let Some(v) = scope.get(k).and_then(|v| v.last()) {
+            let cost = k.len() + v.len() + 4;
+            if used + cost > MAX_INHERIT_ELEM || cost > *budget {
+                el.ns_lost = true;
+                continue;
+            }
+            used += cost;
+            *budget -= cost;
             el.inherited_ns.push((k.clone(), v.clone()));
         }
     }
@@ -283,10 +297,11 @@ pub fn parse(xml: &str) -> Vec<XEl> {
     let mut nodes = 0usize;
     let mut unb: Vec<BTreeSet<String>> = vec![];
     let mut scope: Scope = HashMap::new();
-    let close = |stack: &mut Vec<XEl>, unb: &mut Vec<BTreeSet<String>>, scope: &mut Scope, roots: &mut Vec<XEl>| {
+    let mut budget = MAX_INHERIT_DOC;
+    let close = |stack: &mut Vec<XEl>, unb: &mut Vec<BTreeSet<String>>, scope: &mut Scope, roots: &mut Vec<XEl>, budget: &mut usize| {
         if let Some(mut el) = stack.pop() {
             let mine = unb.pop().unwrap_or_default();
-            finish(&mut el, mine, scope, unb.last_mut());
+            finish(&mut el, mine, scope, unb.last_mut(), budget);
             leave(&el, scope);
             match stack.last_mut() {
                 Some(p) => p.children.push(XNode::El(el)),
@@ -322,7 +337,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
                     el.math = resolve_math(&el, &scope);
                     let mut u = BTreeSet::new();
                     note_uses(&el, &mut u);
-                    finish(&mut el, u, &scope, unb.last_mut());
+                    finish(&mut el, u, &scope, unb.last_mut(), &mut budget);
                     leave(&el, &mut scope);
                     match stack.last_mut() {
                         Some(p) => p.children.push(XNode::El(el)),
@@ -334,7 +349,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
                 if overflow > 0 {
                     overflow -= 1;
                 } else {
-                    close(&mut stack, &mut unb, &mut scope, &mut roots);
+                    close(&mut stack, &mut unb, &mut scope, &mut roots, &mut budget);
                 }
             }
             Event::Text(t) => {
@@ -376,7 +391,7 @@ pub fn parse(xml: &str) -> Vec<XEl> {
         }
     }
     while !stack.is_empty() {
-        close(&mut stack, &mut unb, &mut scope, &mut roots);
+        close(&mut stack, &mut unb, &mut scope, &mut roots, &mut budget);
     }
     roots
 }

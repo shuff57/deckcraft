@@ -911,3 +911,67 @@ fn arg_props_do_not_show_in_linear() {
     assert_eq!(to_linear(&m), "x^2");
     assert!(to_omml(&m).contains("<m:argSz"));
 }
+
+fn grid_of(m: &Math) -> Option<Vec<Vec<String>>> {
+    fn find(s: &[Node]) -> Option<&Vec<Vec<Seq>>> {
+        for n in s {
+            match n.bare() {
+                Node::Matrix { rows } => return Some(rows),
+                Node::Delim { items, .. } => {
+                    for it in items {
+                        if let Some(r) = find(it) {
+                            return Some(r);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    find(&m.body).map(|rows| rows.iter().map(|r| r.iter().map(|c| to_linear(&Math::new(c.clone()))).collect()).collect())
+}
+
+#[test]
+fn typed_matrix_is_a_real_grid() {
+    let want = vec![vec!["a".to_string(), "b".into()], vec!["c".into(), "d".into()]];
+    for src in ["matrix(a,b;c,d)", "[a, b; c, d]", "pmatrix(a, b; c, d)", "■(a&b@c&d)"] {
+        let m = from_linear(src);
+        assert_eq!(grid_of(&m), Some(want.clone()), "{src}: {m:?}");
+        assert_eq!(from_omml(&to_omml(&m)), m, "{src}");
+        assert_eq!(from_linear(&to_linear(&m)), m, "{src}");
+    }
+    // Commas inside nested brackets stay inside the cell; a plain bracket pair is not a grid.
+    assert_eq!(grid_of(&from_linear("matrix(f(x,y),b;c,d)")).map(|g| g.len()), Some(2));
+    assert_eq!(grid_of(&from_linear("[a,b]")), None);
+}
+
+#[test]
+fn namespace_declaration_amplification_is_bounded() {
+    let long = "u".repeat(2000);
+    let mut src = String::from("<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"");
+    for i in 0..60 {
+        src.push_str(&format!(" xmlns:p{i}=\"urn:{long}{i}\""));
+    }
+    src.push('>');
+    let attrs: String = (0..60).map(|i| format!(" p{i}:a=\"1\"")).collect();
+    let n = 2000;
+    for _ in 0..n {
+        src.push_str(&format!("<m:foo{attrs}/>"));
+    }
+    src.push_str("</m:oMath>");
+    let m = from_omml(&src);
+    let out = to_omml(&m);
+    assert!(out.len() < 2 * src.len() + 512 * 1024, "output {} for input {}", out.len(), src.len());
+    // Whatever was emitted stays well-formed and is a fixed point.
+    let again = to_omml(&from_omml(&out));
+    assert_eq!(again, out);
+    for node in &m.body {
+        if let Node::Raw(r) = node.bare() {
+            assert!(r.is_empty() || (r.starts_with("<m:foo") && r.ends_with("/>")), "{r:.80}");
+            if !r.is_empty() {
+                assert!(r.contains("xmlns:p0=") && r.contains("xmlns:p59="), "declared prefixes missing");
+            }
+        }
+    }
+}
