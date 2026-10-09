@@ -113,6 +113,20 @@ fn node_units(n: &Node) -> usize {
     text_of(n).map_or(1, |t| t.chars().count())
 }
 
+/// A term that is one parenthesised group, as a fraction's numerator: the group's contents
+/// (the fraction bar makes the parentheses redundant).
+fn unwrap_paren(mut term: Vec<Node>) -> Vec<Node> {
+    if let [only] = term.as_mut_slice()
+        && let Node::Delim { open, close, items, .. } = bare_mut(only)
+        && open == "("
+        && close == ")"
+        && items.len() == 1
+    {
+        return items.pop().unwrap_or_default();
+    }
+    term
+}
+
 /// Number of units in a sequence.
 pub fn units(seq: &[Node]) -> usize {
     seq.iter().map(node_units).fold(0usize, usize::saturating_add)
@@ -390,6 +404,28 @@ const GREEK: &[(&str, char)] = &[
     ("infty", '\u{221E}'),
 ];
 
+/// Words that become a symbol when typed whole (the letters before the caret are exactly the
+/// word). `pm` must not fire inside `bpm`, so there is no suffix matching for these.
+const WORDS: &[(&str, char)] = &[
+    ("pm", '\u{B1}'),
+    ("times", '\u{D7}'),
+    ("cdot", '\u{B7}'),
+    ("leq", '\u{2264}'),
+    ("geq", '\u{2265}'),
+    ("neq", '\u{2260}'),
+    ("approx", '\u{2248}'),
+    ("partial", '\u{2202}'),
+    ("nabla", '\u{2207}'),
+    ("forall", '\u{2200}'),
+    ("exists", '\u{2203}'),
+];
+
+/// Function names that turn into an upright function node when typed whole.
+const FUNCS: &[&str] = &["sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "log", "ln", "exp"];
+
+/// Characters after which an unparenthesised function argument (`sin x`) is over.
+const ARG_ENDERS: &str = "+\u{2212}=<>,\u{B1}\u{D7}\u{B7}";
+
 /// Most characters one [`Editor::type_str`] call processes.
 const MAX_TYPED: usize = 100_000;
 
@@ -513,8 +549,42 @@ impl Editor {
             '^' => self.script(true),
             '_' => self.script(false),
             '/' => self.fraction(),
-            '-' => self.insert_char('\u{2212}'),
+            '(' => self.open_delim("(", ")"),
+            '[' => self.open_delim("[", "]"),
+            '{' => self.open_delim("{", "}"),
+            ')' | ']' | '}' => {
+                if !self.close_delim(c) {
+                    self.insert_char(c);
+                }
+            }
+            '-' => {
+                if !self.replace_prev(&[('+', '\u{B1}')]) {
+                    self.leave_func_arg();
+                    self.insert_char('\u{2212}');
+                }
+            }
+            '*' => {
+                self.leave_func_arg();
+                self.insert_char('\u{B7}');
+            }
+            '=' => {
+                if !self.replace_prev(&[('<', '\u{2264}'), ('>', '\u{2265}'), ('!', '\u{2260}'), ('~', '\u{2248}')]) {
+                    self.leave_func_arg();
+                    self.insert_char('=');
+                }
+            }
+            '>' => {
+                if !self.replace_prev(&[('\u{2212}', '\u{2192}')]) {
+                    self.leave_func_arg();
+                    self.insert_char('>');
+                }
+            }
             c if c.is_whitespace() || c.is_control() => {}
+            c if ARG_ENDERS.contains(c) => {
+                self.leave_func_arg();
+                self.insert_char(c);
+            }
+            'h' if self.extend_func_name() => {}
             c => {
                 self.insert_char(c);
                 if c.is_ascii_alphabetic() {
@@ -522,6 +592,120 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// The character just before the caret, when there is no selection.
+    fn prev_char(&self) -> Option<char> {
+        if self.selection().is_some() {
+            return None;
+        }
+        let cls = unit_chars(self.seq());
+        cls.get(self.caret.pos.checked_sub(1)?).copied().flatten()
+    }
+
+    /// If the character before the caret is one of `pairs`' first members, replace it by the
+    /// second (`+` then `-` makes a plus-minus sign, `<` then `=` makes `<=` as one symbol).
+    fn replace_prev(&mut self, pairs: &[(char, char)]) -> bool {
+        let Some(p) = self.prev_char() else { return false };
+        let Some(&(_, to)) = pairs.iter().find(|(from, _)| *from == p) else { return false };
+        let pos = self.caret.pos;
+        self.delete_range(pos - 1, pos);
+        self.insert_char(to);
+        true
+    }
+
+    /// The function node whose argument the caret is in.
+    fn func_here(&self) -> Option<(usize, usize)> {
+        let &(i, c) = self.caret.path.last()?;
+        let parent = seq_at(&self.math.body, self.caret.path.get(..self.caret.path.len() - 1)?)?;
+        matches!(parent.get(i)?.bare(), Node::Func { .. }).then_some((i, c))
+    }
+
+    /// Typing an operator ends an unparenthesised function argument: `sin x+1` is `sin x`, plus 1.
+    fn leave_func_arg(&mut self) {
+        for _ in 0..MAX_DEPTH {
+            if self.selection().is_some() || self.func_here().is_none() {
+                return;
+            }
+            let n = self.len_here();
+            if n == 0 || self.caret.pos != n {
+                return;
+            }
+            self.leave_right();
+        }
+    }
+
+    /// `h` right after `sin`, `cos` or `tan` (empty argument) makes `sinh`, `cosh`, `tanh`.
+    fn extend_func_name(&mut self) -> bool {
+        if self.selection().is_some() || self.len_here() != 0 {
+            return false;
+        }
+        let Some((i, _)) = self.func_here() else { return false };
+        let mut parent = self.caret.path.clone();
+        parent.pop();
+        let Some(Node::Func { name, .. }) = seq_at_mut(&mut self.math.body, &parent).and_then(|s| s.get_mut(i)).map(bare_mut) else {
+            return false;
+        };
+        if matches!(name.as_str(), "sin" | "cos" | "tan") {
+            name.push('h');
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `(` `[` `{`: a delimiter pair with the caret inside (around the selection, if any).
+    fn open_delim(&mut self, open: &str, close: &str) {
+        if !self.can_nest() {
+            self.insert_char(open.chars().next().unwrap_or('('));
+            return;
+        }
+        let wrapped = self.selection();
+        let items = match wrapped {
+            Some((a, b)) => self.take_range(a, b),
+            None => vec![],
+        };
+        let node = Node::Delim { open: open.into(), close: close.into(), sep: "|".into(), items: vec![items] };
+        let Some(i) = self.insert_nodes(vec![node]) else { return };
+        self.anchor = None;
+        if wrapped.is_some() {
+            self.caret.pos += 1;
+        } else {
+            self.caret.path.push((i, 0));
+            self.caret.pos = 0;
+        }
+    }
+
+    /// `)` `]` `}`: step out past the delimiter pair that this character closes, when the caret
+    /// is at the end of its contents (possibly inside a root or script that ends there).
+    fn close_delim(&mut self, ch: char) -> bool {
+        if self.selection().is_some() {
+            return false;
+        }
+        let mut path = self.caret.path.clone();
+        let mut pos = self.caret.pos;
+        for _ in 0..=MAX_DEPTH {
+            let Some(seq) = seq_at(&self.math.body, &path) else { return false };
+            if pos != units(seq) {
+                return false;
+            }
+            let Some((i, c)) = path.pop() else { return false };
+            let Some(parent) = seq_at(&self.math.body, &path) else { return false };
+            let Some(node) = parent.get(i) else { return false };
+            let after = start_of(parent, i) + 1;
+            if let Node::Delim { close, .. } = node.bare()
+                && close.chars().eq(std::iter::once(ch))
+            {
+                self.caret = Caret { path, pos: after };
+                self.anchor = None;
+                return true;
+            }
+            if c + 1 != children(node).len() {
+                return false;
+            }
+            pos = after;
+        }
+        false
     }
 
     /// Insert a symbol from the palette, replacing the selection. No name conversion.
@@ -615,8 +799,55 @@ impl Editor {
         s
     }
 
+    /// `_` or `^` inside a big operator: in its empty body they add the limit (`int_0`), and
+    /// in the end of one limit they jump to the other (`sum_i^n`, `int_0^1`).
+    fn nary_limit(&mut self, sup: bool) -> bool {
+        if self.selection().is_some() {
+            return false;
+        }
+        let Some(&(i, c)) = self.caret.path.last() else { return false };
+        let at_end = self.caret.pos == self.len_here();
+        let empty = self.len_here() == 0;
+        let mut parent = self.caret.path.clone();
+        parent.pop();
+        let Some(Node::Nary { sub, sup: up, .. }) = seq_at_mut(&mut self.math.body, &parent).and_then(|s| s.get_mut(i)).map(bare_mut) else {
+            return false;
+        };
+        let body_idx = usize::from(sub.is_some()) + usize::from(up.is_some());
+        let in_sub = sub.is_some() && c == 0;
+        let in_sup = up.is_some() && c == usize::from(sub.is_some());
+        let go = if c == body_idx && empty {
+            true
+        } else if sup {
+            in_sub && at_end
+        } else {
+            in_sup && at_end
+        };
+        if !go {
+            return false;
+        }
+        let idx = if sup {
+            if up.is_none() {
+                *up = Some(vec![]);
+            }
+            usize::from(sub.is_some())
+        } else {
+            if sub.is_none() {
+                *sub = Some(vec![]);
+            }
+            0
+        };
+        self.caret.path.pop();
+        self.caret.path.push((i, idx));
+        self.caret.pos = self.len_here();
+        true
+    }
+
     fn script(&mut self, sup: bool) {
         if !self.can_nest() {
+            return;
+        }
+        if self.nary_limit(sup) {
             return;
         }
         let base = if let Some((a, b)) = self.selection() {
@@ -662,7 +893,7 @@ impl Editor {
             self.take_range(a, b)
         } else {
             let (s, p) = (self.term_start(false), self.caret.pos);
-            self.take_range(s, p)
+            unwrap_paren(self.take_range(s, p))
         };
         let filled = units(&num) > 0;
         let Some(i) = self.insert_nodes(vec![Node::Frac { num, den: vec![] }]) else { return };
@@ -688,13 +919,46 @@ impl Editor {
             }
             return;
         }
-        let exact = GREEK.iter().find(|(n, _)| *n == run);
+        if self.convert_word(&run, pos) {
+            return;
+        }
         let suffix = || GREEK.iter().filter(|(n, _)| n.len() >= 4 && run.ends_with(n)).max_by_key(|(n, _)| n.len());
+        let exact = GREEK.iter().find(|(n, _)| *n == run);
         if let Some((name, sym)) = exact.or_else(suffix) {
             let n = name.chars().count();
             self.delete_range(pos - n, pos);
             self.insert_char(*sym);
         }
+    }
+
+    /// A whole typed word (`pm`, `sin`, `sum`, `lim`...) becomes its symbol or structure.
+    fn convert_word(&mut self, run: &str, pos: usize) -> bool {
+        let n = run.chars().count();
+        if let Some((_, sym)) = WORDS.iter().find(|(w, _)| *w == run) {
+            self.delete_range(pos - n, pos);
+            self.insert_char(*sym);
+            return true;
+        }
+        let node = if FUNCS.contains(&run) {
+            Some((Node::Func { name: run.to_string(), body: vec![] }, 0))
+        } else if let Some(&(_, op, limits)) =
+            [("sum", '\u{2211}', true), ("prod", '\u{220F}', true), ("int", '\u{222B}', false)].iter().find(|(w, ..)| *w == run)
+        {
+            Some((Node::Nary { op, sub: limits.then(Vec::new), sup: limits.then(Vec::new), body: vec![] }, 0))
+        } else if run == "lim" {
+            Some((Node::Limit { lower: true, base: vec![Node::Styled { text: "lim".into(), style: crate::Style::Plain }], lim: vec![] }, 1))
+        } else {
+            None
+        };
+        let Some((node, child)) = node else { return false };
+        if !self.can_nest() {
+            return false;
+        }
+        self.delete_range(pos - n, pos);
+        let Some(i) = self.insert_nodes(vec![node]) else { return true };
+        self.caret.path.push((i, child));
+        self.caret.pos = 0;
+        true
     }
 
     // ---------- templates ----------
@@ -725,7 +989,8 @@ impl Editor {
                 self.take_range(a, b)
             } else {
                 let (s, p) = (self.term_start(atom), self.caret.pos);
-                self.take_range(s, p)
+                let t = self.take_range(s, p);
+                if atom { t } else { unwrap_paren(t) }
             };
             let filled = units(&taken) > 0;
             if let Some(n) = nodes.first_mut()
@@ -846,11 +1111,20 @@ impl Editor {
                         // Over the base letter, not in front of it (that is where we came from).
                         self.caret.pos = self.len_here().min(1);
                     }
+                    self.enter_lone_grid();
                 }
                 _ => self.caret.pos = pos + 1,
             }
         } else {
             self.leave_right();
+        }
+    }
+
+    /// Caret at the start of a delimiter pair that holds only a grid: step into its first cell.
+    fn enter_lone_grid(&mut self) {
+        let grid = matches!(self.seq().as_slice(), [only] if matches!(only.bare(), Node::Matrix { .. } | Node::EqArr { .. }));
+        if grid && self.caret.pos == 0 && self.caret.path.len() < MAX_DEPTH {
+            self.caret.path.push((0, 0));
         }
     }
 
@@ -861,12 +1135,29 @@ impl Editor {
                 Some((i, false, kids, _)) if kids > 0 && self.caret.path.len() < MAX_DEPTH => {
                     self.caret.path.push((i, kids - 1));
                     self.caret.pos = self.len_here();
+                    if self.only_grid_in_delim()
+                        && let Some(k) = self.seq().first().map(|n| children(n).len()).filter(|k| *k > 0)
+                    {
+                        self.caret.path.push((0, k - 1));
+                        self.caret.pos = self.len_here();
+                    }
                 }
                 _ => self.caret.pos = pos - 1,
             }
         } else {
             self.leave_left();
         }
+    }
+
+    /// True when the caret's sequence holds just one grid (matrix or equation array) inside a
+    /// delimiter pair, so the caret position before or after the grid looks the same as the
+    /// grid's own edge and is skipped.
+    fn only_grid_in_delim(&self) -> bool {
+        let seq = self.seq();
+        let grid = matches!(seq.as_slice(), [only] if matches!(only.bare(), Node::Matrix { .. } | Node::EqArr { .. }));
+        let Some(&(i, _)) = self.caret.path.last() else { return false };
+        let parent = self.caret.path.get(..self.caret.path.len() - 1).and_then(|p| seq_at(&self.math.body, p));
+        grid && parent.and_then(|s| s.get(i)).is_some_and(|n| matches!(n.bare(), Node::Delim { .. }))
     }
 
     fn leave_right(&mut self) {
@@ -877,6 +1168,9 @@ impl Editor {
             self.caret.pos = 0;
         } else {
             self.caret.pos = start_of(self.seq(), i) + 1;
+            if self.caret.pos == self.len_here() && self.only_grid_in_delim() {
+                self.leave_right();
+            }
         }
     }
 
@@ -887,6 +1181,9 @@ impl Editor {
             self.caret.pos = self.len_here();
         } else {
             self.caret.pos = start_of(self.seq(), i);
+            if self.caret.pos == 0 && self.only_grid_in_delim() {
+                self.leave_left();
+            }
         }
     }
 

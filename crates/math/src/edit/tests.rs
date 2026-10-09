@@ -387,7 +387,10 @@ fn nesting_depth_is_capped() {
 #[test]
 fn hostile_key_sequences_never_panic_and_keep_the_caret_valid() {
     let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::Home, Key::End, Key::Backspace, Key::Delete];
-    let texts = ["x", "^", "_", "/", "sqrt", "alpha", "2", "-", "(", " ", "pi", "\u{0}", "é", "\n"];
+    let texts = [
+        "x", "^", "_", "/", "sqrt", "alpha", "2", "-", "(", " ", "pi", "\u{0}", "é", "\n", ")", "[", "}", "+-", "<=", "->", "sum", "int_", "sin",
+        "sinh", "lim", "pm", "*", "arcsin",
+    ];
     let ids: Vec<&'static str> = crate::templates().iter().map(|t| t.id).collect();
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {
@@ -431,4 +434,136 @@ fn key_names_parse() {
     assert_eq!(Key::parse(" backspace "), Some(Key::Backspace));
     assert_eq!(Key::parse("del"), Some(Key::Delete));
     assert_eq!(Key::parse("x"), None);
+}
+
+fn ty(s: &str) -> String {
+    lin(&typed(s))
+}
+
+#[test]
+fn brackets_pair_up_and_the_closing_one_steps_out() {
+    let mut e = typed("(a+b");
+    assert_eq!(e.caret().path.len(), 1, "caret is inside the new pair");
+    assert!(matches!(e.math().body.first(), Some(Node::Delim { .. })));
+    e.type_str(")+c");
+    assert!(e.caret().path.is_empty(), "the closing bracket stepped out");
+    assert_eq!(e.math().body.len(), 2, "{:?}", e.math().body);
+    assert_eq!(ty("(a+b)+c"), "(a+b)+c");
+    // A stray closing bracket is just a character.
+    assert_eq!(ty("a)"), "a)");
+    assert_eq!(ty("[x]"), "[x]");
+}
+
+#[test]
+fn open_bracket_wraps_the_selection() {
+    let mut e = typed("ab");
+    e.key(Key::Left, true);
+    e.key(Key::Left, true);
+    e.type_str("(");
+    assert!(matches!(e.math().body.first(), Some(Node::Delim { items, .. }) if units(&items[0]) == 2));
+    assert!(e.caret().path.is_empty());
+}
+
+#[test]
+fn slash_takes_a_parenthesised_group_without_its_parentheses() {
+    let e = typed("(a+b)/");
+    match e.math().body.first() {
+        Some(Node::Frac { num, den }) => {
+            assert_eq!(units(num), 3, "a+b, parentheses dropped");
+            assert!(den.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.caret().path, vec![(0, 1)]);
+}
+
+#[test]
+fn the_quadratic_formula_types_in_reading_order() {
+    let mut e = ed();
+    e.type_str("x=(-b+-sqrt(b^2");
+    e.key(Key::Right, false);
+    e.type_str("-4ac))/2a");
+    // x = frac( -b ± sqrt(b^2 - 4ac), 2a )
+    assert_eq!(e.math().body.len(), 2, "{:?}", e.math().body);
+    let Some(Node::Frac { num, den }) = e.math().body.get(1) else { panic!("{:?}", e.math().body) };
+    assert_eq!(units(den), 2, "2a is the denominator");
+    let l = to_linear(&Math::new(num.clone())).replace(' ', "");
+    assert!(l.contains('\u{B1}') && l.contains('\u{221A}') && l.contains("4ac"), "{l}");
+    assert!(!l.starts_with('('), "no redundant parentheses: {l}");
+    assert!(matches!(num.first(), Some(Node::Text(t)) if t.starts_with('\u{2212}')));
+}
+
+#[test]
+fn plus_minus_and_symbol_words_convert() {
+    assert_eq!(ty("a+-b"), "a\u{B1}b");
+    assert_eq!(ty("pm"), "\u{B1}");
+    assert_eq!(ty("bpm"), "bpm", "pm inside a word stays");
+    assert_eq!(ty("a<=b"), "a\u{2264}b");
+    assert_eq!(ty("a>=b"), "a\u{2265}b");
+    assert_eq!(ty("a!=b"), "a\u{2260}b");
+    assert_eq!(ty("x->y"), "x\u{2192}y");
+    assert_eq!(ty("a*b"), "a\u{B7}b");
+    assert_eq!(ty("2times3"), "2\u{D7}3");
+}
+
+#[test]
+fn big_operators_and_functions_convert_when_typed() {
+    let e = typed("sum");
+    assert!(matches!(e.math().body.first(), Some(Node::Nary { op: '\u{2211}', sub: Some(_), sup: Some(_), .. })));
+    assert_eq!(e.caret().path, vec![(0, 0)], "caret in the lower limit");
+    let mut e = typed("int_0");
+    e.key(Key::Right, false);
+    assert!(matches!(e.math().body.first(), Some(Node::Nary { op: '\u{222B}', sub: Some(_), sup: None, .. })), "{:?}", e.math().body);
+    let e = typed("int_0^1");
+    assert!(
+        matches!(e.math().body.first(), Some(Node::Nary { sub: Some(s), sup: Some(u), .. }) if units(s) == 1 && units(u) == 1),
+        "{:?}",
+        e.math().body
+    );
+    let e = typed("sin");
+    assert!(matches!(e.math().body.first(), Some(Node::Func { name, .. }) if name == "sin"));
+    assert!(matches!(typed("sinh").math().body.first(), Some(Node::Func { name, .. }) if name == "sinh"));
+    assert!(matches!(typed("arcsin").math().body.first(), Some(Node::Func { name, .. }) if name == "arcsin"));
+    assert!(matches!(typed("lim").math().body.first(), Some(Node::Limit { .. })));
+}
+
+#[test]
+fn an_operator_ends_a_function_argument() {
+    let e = typed("sinx+1");
+    assert_eq!(e.math().body.len(), 2, "{:?}", e.math().body);
+    assert!(matches!(e.math().body.first(), Some(Node::Func { body, .. }) if units(body) == 1));
+    let e = typed("sin(x)+1");
+    assert_eq!(e.math().body.len(), 2, "{:?}", e.math().body);
+}
+
+#[test]
+fn right_after_the_last_matrix_cell_leaves_the_parentheses() {
+    let mut e = ed();
+    e.insert_template(&tpl("matrix2"));
+    e.type_str("1");
+    for k in ["2", "3", "4"] {
+        e.key(Key::Right, false);
+        e.type_str(k);
+    }
+    e.key(Key::Right, false);
+    assert!(e.caret().path.is_empty(), "one Right is enough: {:?}", e.caret());
+    e.type_str("+x");
+    assert_eq!(e.math().body.len(), 2);
+    // And back in: Left lands in the last cell.
+    e.key(Key::Left, false);
+    e.key(Key::Left, false);
+    e.key(Key::Left, false);
+    assert_eq!(e.caret().path.len(), 2, "{:?}", e.caret());
+}
+
+#[test]
+fn plain_fence_characters_in_hostile_order_stay_valid() {
+    let mut e = ed();
+    for _ in 0..200 {
+        e.type_str("([{");
+    }
+    for _ in 0..200 {
+        e.type_str(")]}");
+    }
+    assert!(e.is_valid());
 }

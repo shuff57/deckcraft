@@ -33,6 +33,10 @@ const EQ_FAMILY: &str = "Inter";
 const CANVAS_SCALE: f64 = 2.0;
 /// Largest side of the canvas texture, pixels (egui's guaranteed minimum is 2048).
 const MAX_TEXTURE: f64 = 2000.0;
+/// Gap between the canvas edge and the equation, points.
+const VIEW_MARGIN: f32 = 10.0;
+/// Smallest scale a long equation is shrunk to before the canvas scrolls instead.
+const MIN_SCALE: f32 = 0.5;
 /// Seconds per half blink of the caret.
 const BLINK: f64 = 0.5;
 
@@ -64,8 +68,9 @@ pub struct EqState {
     /// Frames left in which the canvas asks for the keyboard (the dialog's first frames are a
     /// sizing pass that cannot take focus).
     auto_focus: u8,
-    /// Give the canvas the keyboard on the next frame (after a palette click).
-    focus_canvas: bool,
+    /// The canvas is where typing goes: it takes the keyboard back whenever nothing else (the
+    /// linear field) holds it, so a click on a palette button does not leave typing dead.
+    wants_canvas: bool,
     tab: Tab,
     /// Where an edited equation lives (`id`, `cell`, `paragraph`, `run`); `None` inserts a new one.
     target: Option<Value>,
@@ -91,7 +96,7 @@ impl EqState {
             ed: Editor::new(Math::default()),
             linear: String::new(),
             auto_focus: 4,
-            focus_canvas: false,
+            wants_canvas: true,
             tab: Tab::Structures,
             target: None,
             error: None,
@@ -204,6 +209,10 @@ fn refresh_canvas(ui: &Ui, st: &mut EqState) {
     st.canvas = Some(Arc::new(Canvas { shown, layout, tex }));
 }
 
+fn linear_id() -> egui::Id {
+    egui::Id::new("eq-linear")
+}
+
 fn canvas_id() -> egui::Id {
     egui::Id::new("eq-canvas")
 }
@@ -216,7 +225,9 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
         st.auto_focus -= 1;
         ui.memory_mut(|m| m.request_focus(id));
     }
-    if std::mem::take(&mut st.focus_canvas) {
+    if ui.memory(|m| m.has_focus(linear_id())) {
+        st.wants_canvas = false;
+    } else if st.wants_canvas {
         ui.memory_mut(|m| m.request_focus(id));
     }
     // Keys the editor uses must not move the focus away.
@@ -234,11 +245,15 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
     refresh_canvas(ui, st);
     let Some(cv) = st.canvas.clone() else { return };
 
-    // Where the equation sits: centred, shrunk to fit.
+    // Where the equation sits: left-aligned so it grows to the right as you type, vertically
+    // centred, shrunk (to at most half size) to fit, then scrolled to keep the caret in view.
     let (w, h) = (cv.layout.width as f32, cv.layout.height as f32);
-    let k = (CANVAS_W / w.max(1.0)).min(CANVAS_H / h.max(1.0)).min(1.0);
+    let room = CANVAS_W - 2.0 * VIEW_MARGIN;
+    let k = (room / w.max(1.0)).max(MIN_SCALE).min(CANVAS_H / h.max(1.0)).min(1.0);
     let size = vec2(w * k, h * k);
-    let origin = pos2(rect.center().x - size.x / 2.0, rect.center().y - size.y / 2.0);
+    let caret_x = cv.layout.caret_rect(st.ed.caret()).map_or(0.0, |r| r.x1 as f32 * k);
+    let scroll = if size.x > room { (caret_x - room * 0.85).clamp(0.0, size.x - room) } else { 0.0 };
+    let origin = pos2(rect.min.x + VIEW_MARGIN - scroll, rect.center().y - size.y / 2.0);
     st.view = (origin, k);
     let to_layout = |p: egui::Pos2| ((p.x - origin.x) / k.max(1e-3), (p.y - origin.y) / k.max(1e-3));
 
@@ -248,6 +263,7 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
         let (x, y) = to_layout(p);
         if pressed && rect.contains(p) {
             ui.memory_mut(|m| m.request_focus(id));
+            st.wants_canvas = true;
             st.ed.set_caret(cv.layout.hit(f64::from(x), f64::from(y)));
             st.dragging = true;
             st.touched = now;
@@ -291,6 +307,15 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
             painter.line_segment([pos2(r.min.x, r.min.y), pos2(r.min.x, r.max.y)], egui::Stroke::new(1.6, t.accent));
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    if !focused {
+        painter.text(
+            pos2(rect.max.x - 8.0, rect.min.y + 6.0),
+            egui::Align2::RIGHT_TOP,
+            "Click here to type",
+            theme::font(11.0),
+            Color32::from_gray(140),
+        );
     }
     let stroke = if focused { egui::Stroke::new(2.0, t.accent) } else { egui::Stroke::new(1.0, t.border) };
     painter.rect_stroke(rect, 3.0, stroke, egui::StrokeKind::Inside);
@@ -373,13 +398,13 @@ fn palette(ui: &mut Ui, st: &mut EqState) {
     }
     if let Some(tpl) = chosen_template {
         st.ed.insert_template(&tpl);
-        st.focus_canvas = true;
+        st.wants_canvas = true;
         st.tree_edited();
         st.touched = ui.input(|i| i.time);
     }
     if let Some(sym) = chosen_symbol {
         st.ed.insert_symbol(sym);
-        st.focus_canvas = true;
+        st.wants_canvas = true;
         st.tree_edited();
         st.touched = ui.input(|i| i.time);
     }
@@ -402,11 +427,14 @@ pub fn body(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bool {
         ui.add_sized(vec2(110.0, 20.0), egui::Label::new("Linear text:"));
         let r = ui.add(
             egui::TextEdit::singleline(&mut st.linear)
-                .id(egui::Id::new("eq-linear"))
+                .id(linear_id())
                 .desired_width(400.0)
                 .font(theme::font(14.0))
                 .hint_text("a^2+b^2=c^2, x=(-b±sqrt(b^2-4ac))/2a"),
         );
+        if r.has_focus() || r.gained_focus() {
+            st.wants_canvas = false;
+        }
         if r.changed() {
             st.linear_edited();
         }
@@ -612,6 +640,32 @@ mod tests {
         // The canvas has the keyboard again: typing continues inside the root.
         typ(&mut h, "z");
         assert_eq!(lin(&h), "√xyz");
+    }
+
+    #[test]
+    fn the_quadratic_formula_types_straight_through() {
+        let mut h = opened();
+        typ(&mut h, "x=(-b+-sqrt(b^2");
+        press(&mut h, Key::ArrowRight);
+        typ(&mut h, "-4ac))/2a");
+        let l = lin(&h);
+        assert!(l.contains('\u{B1}') && l.contains('\u{221A}') && l.ends_with("/2a"), "{l}");
+        assert!(matches!(st(&h).ed.math().body.last(), Some(deckcraft_math::Node::Frac { .. })));
+    }
+
+    #[test]
+    fn typing_survives_a_palette_click_and_lost_focus() {
+        let mut h = opened();
+        // Something else steals the keyboard (as a real pointer click on a button does).
+        h.state_mut().dialog.as_mut().and_then(|d| d.eq.as_deref_mut()).expect("state").wants_canvas = true;
+        h.get_by_label("a/b").click_accesskit();
+        h.run();
+        h.run();
+        h.get_by_label("x^n").click_accesskit();
+        h.run();
+        h.run();
+        typ(&mut h, "2");
+        assert!(lin(&h).contains('2'), "{}", lin(&h));
     }
 
     #[test]
