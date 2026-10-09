@@ -57,6 +57,9 @@ pub struct Deco {
     pub behind: bool,
     /// Paragraph the decoration belongs to (by-paragraph animation).
     pub para: usize,
+    /// A filled vector shape (equation radicals, delimiters, big operators), in layout
+    /// coordinates; `rect` is its bounding box. `None` for plain boxes.
+    pub path: Option<std::sync::Arc<kurbo::BezPath>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -915,7 +918,7 @@ fn layout_scaled(ctx: &Ctx, shape: &Shape, body: &TextBody, bp: &BodyProps, opts
                 let n = p.cells.iter().skip(*ci + 1).take_while(|c| c.atom.is_none() && c.ch == '\u{2060}').count() + 1;
                 math::emit(m, x, line.baseline - st.baseline * st.size, st.color, st.alpha, line.para, (*ci, ci + n), &mut out.runs, &mut out.decos);
                 if let Some(hl) = st.highlight {
-                    out.decos.push(Deco { rect: Rect::new(x, line.top, x + m.w, line.bottom), color: hl, behind: true, para: line.para });
+                    out.decos.push(Deco { rect: Rect::new(x, line.top, x + m.w, line.bottom), color: hl, behind: true, para: line.para, path: None });
                 }
                 continue;
             }
@@ -954,20 +957,26 @@ fn layout_scaled(ctx: &Ctx, shape: &Shape, body: &TextBody, bp: &BodyProps, opts
             let adv = line.caret_x.get(ci - line.start + 1).copied().unwrap_or(x) - line.caret_x.get(ci - line.start).copied().unwrap_or(x);
             let cx = line.caret_x.get(ci - line.start).copied().unwrap_or(x);
             if let Some(hl) = st.highlight {
-                out.decos.push(Deco { rect: Rect::new(cx, line.top, cx + adv, line.bottom), color: hl, behind: true, para: line.para });
+                out.decos.push(Deco { rect: Rect::new(cx, line.top, cx + adv, line.bottom), color: hl, behind: true, para: line.para, path: None });
             }
             if !cell.ch.is_whitespace() || st.underline.is_some() {
                 if let Some(uc) = st.underline {
                     let t = (st.size * 0.06).max(0.5);
                     let uy = line.baseline + st.size * 0.12;
-                    out.decos.push(Deco { rect: Rect::new(cx, uy, cx + adv, uy + t), color: uc, behind: false, para: line.para });
+                    out.decos.push(Deco { rect: Rect::new(cx, uy, cx + adv, uy + t), color: uc, behind: false, para: line.para, path: None });
                 }
                 if let Some(sk) = st.strike {
                     let t = (st.size * 0.05).max(0.5);
                     let sy = line.baseline - st.size * 0.3;
-                    out.decos.push(Deco { rect: Rect::new(cx, sy, cx + adv, sy + t), color: st.color, behind: false, para: line.para });
+                    out.decos.push(Deco { rect: Rect::new(cx, sy, cx + adv, sy + t), color: st.color, behind: false, para: line.para, path: None });
                     if sk == Strike::Double {
-                        out.decos.push(Deco { rect: Rect::new(cx, sy - t * 2.0, cx + adv, sy - t), color: st.color, behind: false, para: line.para });
+                        out.decos.push(Deco {
+                            rect: Rect::new(cx, sy - t * 2.0, cx + adv, sy - t),
+                            color: st.color,
+                            behind: false,
+                            para: line.para,
+                            path: None,
+                        });
                     }
                 }
             }
@@ -988,6 +997,8 @@ fn merge_decos(v: Vec<Deco>) -> Vec<Deco> {
         if let Some(last) = out.last_mut()
             && last.color == d.color
             && last.behind == d.behind
+            && last.path.is_none()
+            && d.path.is_none()
             && (last.rect.y0 - d.rect.y0).abs() < 0.01
             && (last.rect.y1 - d.rect.y1).abs() < 0.01
             && (last.rect.x1 - d.rect.x0).abs() < 0.5
