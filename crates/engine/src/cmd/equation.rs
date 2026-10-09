@@ -2,8 +2,8 @@
 //! text. The commands here create, replace and read those runs; the dialog and agents use them.
 
 use deckcraft_math::Math;
-use deckcraft_model::{ShapeId, ShapeKind};
 use deckcraft_model::text::{Run, RunKind, RunProps};
+use deckcraft_model::{ShapeId, ShapeKind};
 use serde_json::{Value, json};
 
 use super::*;
@@ -584,7 +584,10 @@ mod tests {
 
     #[test]
     fn equations_in_table_cells_are_reachable() {
-        use deckcraft_model::{ShapeKind, text::{Run, RunKind}};
+        use deckcraft_model::{
+            ShapeKind,
+            text::{Run, RunKind},
+        };
         let mut s = session();
         let tid = s.execute("insert.table", &json!({"rows": 2, "cols": 2})).unwrap()["id"].as_u64().unwrap();
         let src = s.execute("equation.fromLinear", &json!({"linear": "x/2"})).unwrap();

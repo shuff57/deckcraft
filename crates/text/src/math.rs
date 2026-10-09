@@ -415,6 +415,30 @@ impl Lay {
         if xh.is_finite() && xh > 0.0 { xh } else { 0.45 * sz }
     }
 
+    /// Ink extent (width, height) of a character in the upright face, in em; `None` if the face
+    /// has no outline for it (no fonts installed).
+    fn ink_em(&self, c: char) -> Option<(f64, f64)> {
+        let face = self.faces.get(Var::Upright);
+        let gid = face.glyph_for(c);
+        let (x0, y0, x1, y1) = (gid != 0).then(|| ink(face, gid)).flatten()?;
+        let u = face.upem.max(1.0);
+        let (w, h) = ((x1 - x0) / u, (y1 - y0) / u);
+        (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+    }
+
+    /// Weight of horizontal rules (fraction bars, radical strokes): the thickness of the font's
+    /// own minus sign, so rules match the text.
+    fn hbar(&self, sz: f64) -> f64 {
+        let em = self.ink_em('\u{2212}').map(|(_, h)| h).unwrap_or(RULE);
+        em.clamp(0.03, 0.075) * sz
+    }
+
+    /// Weight of vertical strokes (brackets, bars): the stem of the font's own `|`.
+    fn stem(&self, sz: f64) -> f64 {
+        let em = self.ink_em('|').map(|(w, _)| w).unwrap_or(RULE);
+        em.clamp(0.03, 0.08) * sz
+    }
+
     fn axis(&self, sz: f64) -> f64 {
         0.25 * sz
     }
@@ -661,7 +685,7 @@ impl Lay {
     }
 
     fn frac(&self, num: MathBox, den: MathBox, st: St, sz: f64) -> MathBox {
-        let t = RULE * sz;
+        let t = self.hbar(sz);
         let axis = self.axis(sz);
         let display = st == St::Display;
         // TeX keeps 3 rule widths between the bar and the nearest ink in every style, so a radical
@@ -683,31 +707,39 @@ impl Lay {
     }
 
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
-        let t = RULE * sz;
+        let t = self.hbar(sz);
         // TeX clearance under the bar, so nested bars stay visibly apart.
         let bar_top = body.asc + 0.22 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
         let pre = deg.as_ref().map(|d| (d.w - 0.45 * sz).max(0.0) + kern_in).unwrap_or(0.0);
-        // The sign and its bar are one outline, so the hook, the strokes and the vinculum join
-        // without seams: a short tick, a heavy down stroke, a light up stroke into the bar.
+        // The sign and its bar are one continuous stroke of the bar's own weight: a short tick,
+        // the down stroke, the up stroke and the vinculum, joined without seams.
         let top = -bar_top;
-        let (ts, td) = (0.055 * sz, 0.125 * sz);
-        let hook_y = bottom - (0.5 * sz).min(total * 0.55);
-        let c0 = (pre, hook_y + 0.03 * sz);
-        let c1 = (pre + 0.1 * sz, hook_y - 0.03 * sz);
-        let c2 = (c1.0 + 0.22 * sz, bottom - 0.01 * sz);
-        let dxu = 0.3 * sz + 0.09 * total.min(3.0 * sz);
-        let c3 = (c2.0 + dxu, top + t * 0.8);
+        let left = 0.04 * sz + t;
+        let tall = (0.55 * sz).min(total * 0.5);
+        let hook_y = bottom - tall;
+        let c0 = (pre + left, hook_y + 0.05 * sz);
+        let c1 = (c0.0 + 0.09 * sz, hook_y);
+        let c2 = (c1.0 + 0.12 * sz + 0.1 * tall, bottom - t / 2.0);
+        let dxu = 0.22 * sz + 0.16 * (total - tall).clamp(0.0, 3.0 * sz);
+        let c3 = (c2.0 + dxu, top + t / 2.0);
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
         let end = end_body + bw + 0.03 * sz;
-        let mut sign = BezPath::new();
-        for (p, q, w, ext) in [(c0, c1, ts, true), (c1, c2, td, true), (c2, c3, ts, false)] {
-            add_segment(&mut sign, p, q, w, ext);
-        }
-        add_poly(&mut sign, &[(c3.0 - ts, top), (end, top), (end, top + t), (c3.0 - ts, top + t)]);
+        let mut line = BezPath::new();
+        line.move_to(c0);
+        line.line_to(c1);
+        line.line_to(c2);
+        line.line_to(c3);
+        line.line_to((end, c3.1));
+        let st = kurbo::Stroke::new(t)
+            .with_join(kurbo::Join::Miter)
+            .with_miter_limit(6.0)
+            .with_start_cap(kurbo::Cap::Round)
+            .with_end_cap(kurbo::Cap::Butt);
+        let sign = kurbo::stroke(line.elements().iter().copied(), &st, &kurbo::StrokeOpts::default(), 0.02);
         let mut out = MathBox::default();
         out.path(sign);
         if let Some(d) = deg {
@@ -799,7 +831,8 @@ impl Lay {
         match c {
             '\u{2211}' => {
                 w = 0.92 * h;
-                let (tb, ts, hz) = (0.062 * h, 0.062 * h, 0.12 * h);
+                let tb = (self.hbar(sz) * 1.8).min(0.062 * h);
+                let (ts, hz) = (tb, 0.12 * h);
                 let m = 0.6 * w;
                 let slope = (m - hz) / (h / 2.0);
                 let xa = |y: f64| slope * y + hz;
@@ -856,9 +889,13 @@ impl Lay {
         match c {
             '(' | ')' => {
                 let open = c == '(';
-                let bulge = (0.12 * sz + 0.06 * target).min(0.3 * sz);
-                let thick = (0.075 * sz + 0.008 * target).min(0.105 * sz);
-                let tip = 0.028 * sz;
+                // Proportions follow the font's own parenthesis: its width sets the belly, the
+                // stem of `|` the weight; taller shapes only deepen the belly slowly.
+                let (gw, gh) = self.ink_em('(').unwrap_or((0.2, 0.9));
+                let grow = (target / (gh * sz).max(1e-6) - 1.0).clamp(0.0, 4.0);
+                let thick = self.stem(sz) * 1.15;
+                let tip = (thick * 0.3).max(0.35);
+                let bulge = ((gw * sz - tip).max(0.07 * sz) * (1.0 + 0.12 * grow)).min(0.3 * sz);
                 let wid = bulge + tip;
                 let x = if open { pad + wid } else { pad };
                 b.path(paren_path(open, x, top, bot, bulge, thick, tip));
@@ -866,7 +903,7 @@ impl Lay {
             }
             '{' | '}' => {
                 let open = c == '{';
-                let sw = (0.058 * sz + 0.004 * target).min(0.08 * sz);
+                let sw = self.stem(sz) * 0.9;
                 let wid = 0.3 * sz;
                 let (mid, q) = ((top + bot) / 2.0, (target * 0.12).min(0.3 * sz).max(0.12 * sz));
                 // Centre line in a box of width `wid`, drawn for `{` and mirrored for `}`.
@@ -888,7 +925,7 @@ impl Lay {
             }
             '\u{27E8}' | '\u{27E9}' | '\u{2329}' | '\u{232A}' => {
                 let open = matches!(c, '\u{27E8}' | '\u{2329}');
-                let sw = (0.05 * sz).max(0.4);
+                let sw = self.stem(sz).max(0.4);
                 let wid = (0.12 * sz + 0.1 * target).min(0.4 * sz);
                 let (a, z) = if open { (pad + wid, pad) } else { (pad, pad + wid) };
                 let mid = (top + bot) / 2.0;
@@ -910,12 +947,18 @@ impl Lay {
             asc = asc.max(b.asc);
             desc = desc.max(b.desc);
         }
-        // TeX: cover 90.1% of the larger side around the axis, but fall short of the full height by
-        // at most 5pt (at a 10pt font), so tall content gets delimiters that really enclose it.
         let half = (asc - axis).max(desc + axis).max(0.0);
-        let target = (2.0 * half * 0.901).max(2.0 * half - 0.5 * sz).max(sz);
+        // Brackets enclose their content: as tall as it, plus a hair of overshoot.
+        let target = (2.0 * half + 0.05 * sz).max(sz);
         let make = |s: &str| -> Option<MathBox> {
             let c = s.chars().find(|c| !c.is_whitespace())?;
+            // Around ordinary text a bracket is the font's own glyph, so it matches the text.
+            if matches!(c, '(' | ')' | '{' | '}')
+                && let Some((_, gh)) = self.ink_em(c)
+                && target <= gh * sz * 1.3
+            {
+                return Some(self.stretch(c, target, sz));
+            }
             Some(self.rule_delim(c, target, sz).or_else(|| self.path_delim(c, target, sz)).unwrap_or_else(|| self.stretch(c, target, sz)))
         };
         let mut parts = vec![];
@@ -943,7 +986,7 @@ impl Lay {
 
     /// Delimiters drawn as rules (brackets, floors, ceilings, bars): crisp and as tall as asked.
     fn rule_delim(&self, c: char, target: f64, sz: f64) -> Option<MathBox> {
-        let t = 0.05 * sz;
+        let t = self.stem(sz);
         let arm = 0.28 * sz;
         let pad = 0.06 * sz;
         let (top, bot) = (-self.axis(sz) - target / 2.0, -self.axis(sz) + target / 2.0);
@@ -1199,8 +1242,8 @@ mod tests {
     fn delimiters_grow_around_tall_content() {
         let small = lay("(x)", false);
         let big = lay("(a/b)", false);
-        assert_eq!(big.paths(), 2);
-        assert_eq!(small.paths(), 2);
+        assert_eq!(big.paths(), 2, "tall content gets drawn parentheses");
+        assert!(small.paths() == 2 || small.paths() == 0, "text-height parentheses are glyphs or shapes");
         assert!(big.asc + big.desc > small.asc + small.desc);
     }
 
@@ -1225,11 +1268,12 @@ mod tests {
     #[test]
     fn delimiters_radicals_and_sums_are_drawn_shapes() {
         let paren = lay("(x)", false);
-        assert_eq!(paren.paths(), 2, "one crescent per parenthesis");
+        assert_eq!(lay("(a/b)", false).paths(), 2, "one crescent per parenthesis");
+        assert!(paren.paths() == 2 || paren.paths() == 0);
         assert!(lay("sqrt(x)", false).paths() >= 1);
         let sum = lay("sum_(i=1)^n i", true);
         assert!(sum.paths() >= 1);
-        let o = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:d><m:dPr><m:begChr m:val=\"{\"/><m:endChr m:val=\"}\"/></m:dPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>";
+        let o = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:d><m:dPr><m:begChr m:val=\"{\"/><m:endChr m:val=\"}\"/></m:dPr><m:e><m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f></m:e></m:d></m:oMath>";
         let brace = layout_math(&from_omml(o), &face(), 20.0, false, false);
         assert!(brace.paths() >= 2);
         // All shapes stay inside finite extents.
