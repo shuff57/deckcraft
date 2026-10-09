@@ -2,6 +2,10 @@
 //! was parsed up to the error.
 
 use crate::{MAX_DEPTH, MAX_NODES};
+
+/// Deepest XML nesting kept: room for `MAX_DEPTH` levels of math nodes, each costing up to two
+/// XML levels (`m:f` + `m:num`), plus the `oMathPara`/`oMath` wrappers.
+pub const XML_DEPTH: usize = 2 * MAX_DEPTH + 8;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::{BTreeSet, HashMap};
@@ -20,6 +24,9 @@ pub struct XEl {
     pub children: Vec<XNode>,
     /// `xmlns` declarations from ancestors that this element's subtree actually uses (bounded).
     pub inherited_ns: Vec<(String, String)>,
+    /// True when the element is in the OMML namespace (by URI; an unbound `m` or empty prefix
+    /// counts, so bare fragments without declarations still read).
+    pub math: bool,
 }
 
 impl XEl {
@@ -50,8 +57,22 @@ impl XEl {
     }
 }
 
+/// True for characters XML 1.0 can carry and that are not noncharacters.
+pub fn xml_ok(c: char) -> bool {
+    let u = c as u32;
+    matches!(u, 0x9 | 0xA | 0xD | 0x20..=0xFDCF | 0xFDF0..=0x10FFFF) && (u & 0xFFFE) != 0xFFFE
+}
+
+/// Drop characters that cannot appear in XML (controls, noncharacters).
+pub fn clean(s: &str) -> String {
+    if s.chars().all(xml_ok) { s.to_string() } else { s.chars().filter(|&c| xml_ok(c)).collect() }
+}
+
 pub fn escape(s: &str, out: &mut String) {
     for c in s.chars() {
+        if !xml_ok(c) {
+            continue;
+        }
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -64,7 +85,7 @@ pub fn escape(s: &str, out: &mut String) {
 
 /// Serialise an element (with inherited namespace declarations it does not declare itself).
 pub fn write_el(e: &XEl, with_inherited: bool, out: &mut String, depth: usize) {
-    if depth > MAX_DEPTH + 16 {
+    if depth > XML_DEPTH + 4 {
         return;
     }
     out.push('<');
@@ -110,14 +131,15 @@ fn start_el(b: &BytesStart, reader: &Reader<&[u8]>) -> XEl {
         let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
         let v =
             a.decode_and_unescape_value(reader.decoder()).map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
-        attrs.push((k, v));
+        attrs.push((k, clean(&v)));
     }
-    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![] };
+    let mut el = XEl { name, attrs, children: vec![], inherited_ns: vec![], math: false };
     cap_decls(&mut el);
     el
 }
 
 fn push_text(p: &mut XEl, s: &str) {
+    let s = &clean(s);
     if s.is_empty() {
         return;
     }
@@ -172,6 +194,18 @@ fn note_uses(el: &XEl, unbound: &mut BTreeSet<String>) {
         {
             add(&format!("xmlns:{p}"));
         }
+    }
+}
+
+/// Namespace test by URI, falling back to the conventional spelling when the prefix is unbound.
+fn resolve_math(el: &XEl, scope: &Scope) -> bool {
+    let key = match el.name.split_once(':') {
+        Some((p, _)) => format!("xmlns:{p}"),
+        None => "xmlns".to_string(),
+    };
+    match scope.get(&key).and_then(|v| v.last()) {
+        Some(uri) => uri == crate::OMML_NS,
+        None => matches!(el.prefix(), "m" | ""),
     }
 }
 
@@ -245,11 +279,12 @@ pub fn parse(xml: &str) -> Vec<XEl> {
         }
         match ev {
             Event::Start(b) => {
-                if overflow > 0 || stack.len() >= MAX_DEPTH {
+                if overflow > 0 || stack.len() >= XML_DEPTH {
                     overflow += 1;
                 } else {
-                    let el = start_el(&b, &reader);
+                    let mut el = start_el(&b, &reader);
                     enter(&el, &mut scope);
+                    el.math = resolve_math(&el, &scope);
                     let mut u = BTreeSet::new();
                     note_uses(&el, &mut u);
                     unb.push(u);
@@ -257,9 +292,10 @@ pub fn parse(xml: &str) -> Vec<XEl> {
                 }
             }
             Event::Empty(b) => {
-                if overflow == 0 && stack.len() < MAX_DEPTH {
+                if overflow == 0 && stack.len() < XML_DEPTH {
                     let mut el = start_el(&b, &reader);
                     enter(&el, &mut scope);
+                    el.math = resolve_math(&el, &scope);
                     let mut u = BTreeSet::new();
                     note_uses(&el, &mut u);
                     finish(&mut el, u, &scope, unb.last_mut());

@@ -9,9 +9,10 @@ mod linear;
 mod omml;
 mod templates;
 mod xml;
+pub(crate) use xml::XML_DEPTH;
 
 pub use linear::{from_linear, to_linear};
-pub use omml::{OMML_NS, from_omml, to_omml};
+pub use omml::{OMATH_BREAK, OMML_NS, from_omml, to_omml};
 pub use templates::{Template, template, templates};
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,37 @@ pub enum Node {
     Boxed { border: bool, body: Seq },
     /// Unknown OMML element, kept verbatim so it survives a round trip.
     Raw(String),
+    /// A node together with the OMML properties the tree does not model (`fPr/type`, `m:scr`,
+    /// `m:lit`, `m:ctrlPr`, `w:rPr` fonts, `limLoc`, `grow`, `shp`, ...), re-emitted on write so a
+    /// first edit does not rewrite the equation into a lossy form. Layout and linear text see
+    /// straight through it.
+    Props { extra: Extra, node: Box<Node> },
+}
+
+/// Unmodelled OMML properties of one element (see [`Node::Props`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extra {
+    /// Children of the element's property container (`m:fPr`, `m:rPr`, ...): (name, verbatim XML).
+    pub pr: Vec<(String, String)>,
+    /// Run only: sibling elements other than `m:rPr` and `m:t` (for example `w:rPr`), verbatim.
+    pub side: Vec<String>,
+}
+
+impl Extra {
+    pub fn is_empty(&self) -> bool {
+        self.pr.is_empty() && self.side.is_empty()
+    }
+}
+
+impl Node {
+    /// The node with any [`Node::Props`] wrappers removed.
+    pub fn bare(&self) -> &Node {
+        let mut n = self;
+        while let Node::Props { node, .. } = n {
+            n = node;
+        }
+        n
+    }
 }
 
 #[cfg(test)]

@@ -1,12 +1,57 @@
 //! OMML (ECMA-376 Part 1, §22.1) reader and writer.
 
 use crate::xml::{self, XEl};
-use crate::{Math, Node, Seq, Style};
+use crate::{Extra, Math, Node, Seq, Style};
 
 pub const OMML_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
 
+/// Joins two `m:oMath` children of one `m:oMathPara` (or sibling `m:oMath` elements) in a body;
+/// written back verbatim, which restores the two elements.
+pub const OMATH_BREAK: &str = "</m:oMath><m:oMath>";
+
 fn is_math(e: &XEl) -> bool {
-    matches!(e.prefix(), "m" | "")
+    e.math
+}
+
+/// Children of `e`'s property container (`<local>Pr`) that the tree does not model.
+fn extra_pr(e: &XEl, modeled: &[&str]) -> Vec<(String, String)> {
+    let Some(pr) = child(e, &format!("{}Pr", e.local())) else { return vec![] };
+    pr.els()
+        .filter(|c| !(is_math(c) && modeled.contains(&c.local())))
+        .map(|c| (if is_math(c) { c.local().to_string() } else { c.name.clone() }, extra_xml(c)))
+        .collect()
+}
+
+/// Verbatim XML of a preserved property; the redundant `xmlns:m` is dropped because `to_omml`
+/// declares it on the root.
+fn extra_xml(c: &XEl) -> String {
+    let x = raw_xml(c);
+    let decl = format!(" xmlns:m=\"{OMML_NS}\"");
+    if c.name.starts_with("m:") { x.replacen(&decl, "", 1) } else { x }
+}
+
+fn keep(node: Node, pr: Vec<(String, String)>) -> Node {
+    if pr.is_empty() { node } else { Node::Props { extra: Extra { pr, side: vec![] }, node: Box::new(node) } }
+}
+
+/// Schema order of property children, so merged output stays valid.
+fn pr_order(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "fPr" => &["type", "ctrlPr"],
+        "radPr" => &["degHide", "ctrlPr"],
+        "sSubSupPr" => &["alnScr", "ctrlPr"],
+        "naryPr" => &["chr", "limLoc", "grow", "subHide", "supHide", "ctrlPr"],
+        "dPr" => &["begChr", "sepChr", "endChr", "grow", "shp", "ctrlPr"],
+        "mPr" => &["baseJc", "plcHide", "rSp", "cSp", "rSpRule", "cGpRule", "cGp", "mcs", "ctrlPr"],
+        "accPr" => &["chr", "ctrlPr"],
+        "barPr" => &["pos", "ctrlPr"],
+        "groupChrPr" => &["chr", "pos", "vertJc", "ctrlPr"],
+        "eqArrPr" => &["baseJc", "maxDist", "objDist", "rSp", "rSpRule", "ctrlPr"],
+        "boxPr" => &["opEmu", "noBreak", "diff", "brk", "aln", "ctrlPr"],
+        "borderBoxPr" => &["hideTop", "hideBot", "hideLeft", "hideRight", "strikeH", "strikeV", "strikeBLTR", "strikeTLBR", "ctrlPr"],
+        "rPr" => &["lit", "nor", "scr", "sty", "br", "aln"],
+        _ => &["ctrlPr"],
+    }
 }
 
 fn child<'a>(e: &'a XEl, local: &str) -> Option<&'a XEl> {
@@ -108,40 +153,82 @@ fn convert_el(e: &XEl, out: &mut Seq) {
         "r" => {
             let mut s = String::new();
             let mut other = false;
+            let mut side = vec![];
             for c in e.els() {
                 if is_math(c) && c.local() == "t" {
                     s.push_str(&c.text());
-                } else if !(is_math(c) && c.local() == "rPr") && c.prefix() != "w" && c.prefix() != "a" && !(is_math(c) && c.local() == "ctrlPr") {
+                } else if is_math(c) && c.local() == "rPr" {
+                } else if is_math(c) {
                     other = true;
+                } else {
+                    side.push(extra_xml(c));
                 }
             }
             if other && s.is_empty() {
                 out.push(raw(e));
+                return;
+            }
+            let style = run_style(e);
+            let mut pr = vec![];
+            if let Some(rp) = child(e, "rPr") {
+                for c in rp.els() {
+                    let modeled = is_math(c)
+                        && match c.local() {
+                            "nor" => style == Some(Style::Normal),
+                            "sty" => matches!(style, Some(Style::Plain | Style::Bold | Style::BoldItalic)),
+                            _ => false,
+                        };
+                    if !modeled {
+                        pr.push((if is_math(c) { c.local().to_string() } else { c.name.clone() }, extra_xml(c)));
+                    }
+                }
+            }
+            if pr.is_empty() && side.is_empty() {
+                push_styled(out, &s, style);
             } else {
-                push_styled(out, &s, run_style(e));
+                let node = match style {
+                    Some(style) => Node::Styled { text: s, style },
+                    None => Node::Text(s),
+                };
+                out.push(Node::Props { extra: Extra { pr, side }, node: Box::new(node) });
             }
         }
-        "f" => out.push(Node::Frac { num: seq_of(e, "num"), den: seq_of(e, "den") }),
+        "f" => out.push(keep(Node::Frac { num: seq_of(e, "num"), den: seq_of(e, "den") }, extra_pr(e, &[]))),
         "rad" => {
             let hide = flag(e, "radPr", "degHide");
             let deg = if hide { None } else { opt_seq(e, "deg") };
-            out.push(Node::Rad { deg, body: seq_of(e, "e") });
+            out.push(keep(Node::Rad { deg, body: seq_of(e, "e") }, extra_pr(e, &["degHide"])));
         }
-        "sSup" => out.push(Node::Script { base: seq_of(e, "e"), sub: None, sup: Some(seq_of(e, "sup")) }),
-        "sSub" => out.push(Node::Script { base: seq_of(e, "e"), sub: Some(seq_of(e, "sub")), sup: None }),
-        "sSubSup" => out.push(Node::Script { base: seq_of(e, "e"), sub: Some(seq_of(e, "sub")), sup: Some(seq_of(e, "sup")) }),
+        "sSup" => out.push(keep(Node::Script { base: seq_of(e, "e"), sub: None, sup: Some(seq_of(e, "sup")) }, extra_pr(e, &[]))),
+        "sSub" => out.push(keep(Node::Script { base: seq_of(e, "e"), sub: Some(seq_of(e, "sub")), sup: None }, extra_pr(e, &[]))),
+        "sSubSup" => {
+            out.push(keep(Node::Script { base: seq_of(e, "e"), sub: Some(seq_of(e, "sub")), sup: Some(seq_of(e, "sup")) }, extra_pr(e, &[])))
+        }
         "nary" => {
-            let op = val_of(e, "naryPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{222B}');
+            // No `m:chr` means the default integral; an empty `m:chr` means no operator (NUL).
+            let op = match val_of(e, "naryPr", "chr") {
+                Some(v) => v.chars().next().unwrap_or('\0'),
+                None => '\u{222B}',
+            };
             let sub = if flag(e, "naryPr", "subHide") { None } else { opt_seq(e, "sub") };
             let sup = if flag(e, "naryPr", "supHide") { None } else { opt_seq(e, "sup") };
-            out.push(Node::Nary { op, sub, sup, body: seq_of(e, "e") });
+            let mut pr = extra_pr(e, &["chr", "subHide", "supHide"]);
+            // The writer supplies the usual limit placement; only a different one is preserved.
+            let usual = if matches!(op, '\u{222B}'..='\u{2233}') { "subSup" } else { "undOvr" };
+            if val_of(e, "naryPr", "limLoc").as_deref() == Some(usual) {
+                pr.retain(|(k, _)| k != "limLoc");
+            }
+            out.push(keep(Node::Nary { op, sub, sup, body: seq_of(e, "e") }, pr));
         }
         "d" => {
             let open = val_of(e, "dPr", "begChr").unwrap_or_else(|| "(".into());
             let close = val_of(e, "dPr", "endChr").unwrap_or_else(|| ")".into());
             let sep = val_of(e, "dPr", "sepChr").unwrap_or_else(|| "|".into());
-            let items: Vec<Seq> = e.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect();
-            out.push(Node::Delim { open, close, sep, items });
+            let mut items: Vec<Seq> = e.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect();
+            if items.is_empty() {
+                items.push(Seq::new());
+            }
+            out.push(keep(Node::Delim { open, close, sep, items }, extra_pr(e, &["begChr", "endChr", "sepChr"])));
         }
         "m" => {
             let rows = e
@@ -149,12 +236,12 @@ fn convert_el(e: &XEl, out: &mut Seq) {
                 .filter(|r| is_math(r) && r.local() == "mr")
                 .map(|r| r.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect::<Vec<_>>())
                 .collect();
-            out.push(Node::Matrix { rows });
+            out.push(keep(Node::Matrix { rows }, extra_pr(e, &[])));
         }
         "func" => {
             let name = seq_of(e, "fName");
             match plain_text(&name) {
-                Some(n) => out.push(Node::Func { name: n.trim().to_string(), body: seq_of(e, "e") }),
+                Some(n) => out.push(keep(Node::Func { name: n.trim().to_string(), body: seq_of(e, "e") }, extra_pr(e, &[]))),
                 // A structured name (Word writes `lim` as a limLow here): keep it, then the body.
                 None => {
                     out.extend(name);
@@ -164,46 +251,70 @@ fn convert_el(e: &XEl, out: &mut Seq) {
         }
         "acc" => {
             let ch = val_of(e, "accPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{0302}');
-            out.push(Node::Accent { ch, body: seq_of(e, "e") });
+            out.push(keep(Node::Accent { ch, body: seq_of(e, "e") }, extra_pr(e, &["chr"])));
         }
-        "limLow" | "limUpp" => out.push(Node::Limit { lower: e.local() == "limLow", base: seq_of(e, "e"), lim: seq_of(e, "lim") }),
-        "eqArr" => out.push(Node::EqArr { rows: e.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect() }),
-        "sPre" => out.push(Node::PreScript { sub: seq_of(e, "sub"), sup: seq_of(e, "sup"), base: seq_of(e, "e") }),
-        "bar" => out.push(Node::Bar { top: val_of(e, "barPr", "pos").as_deref() == Some("top"), body: seq_of(e, "e") }),
+        "limLow" | "limUpp" => {
+            out.push(keep(Node::Limit { lower: e.local() == "limLow", base: seq_of(e, "e"), lim: seq_of(e, "lim") }, extra_pr(e, &[])))
+        }
+        "eqArr" => {
+            let mut rows: Vec<Seq> = e.els().filter(|c| is_math(c) && c.local() == "e").map(convert_children).collect();
+            if rows.is_empty() {
+                rows.push(Seq::new());
+            }
+            out.push(keep(Node::EqArr { rows }, extra_pr(e, &[])));
+        }
+        "sPre" => out.push(keep(Node::PreScript { sub: seq_of(e, "sub"), sup: seq_of(e, "sup"), base: seq_of(e, "e") }, extra_pr(e, &[]))),
+        "bar" => out.push(keep(Node::Bar { top: val_of(e, "barPr", "pos").as_deref() == Some("top"), body: seq_of(e, "e") }, extra_pr(e, &["pos"]))),
         "groupChr" => {
             let ch = val_of(e, "groupChrPr", "chr").and_then(|s| s.chars().next()).unwrap_or('\u{23DF}');
             let top = val_of(e, "groupChrPr", "pos").as_deref() == Some("top");
-            out.push(Node::GroupChr { ch, top, body: seq_of(e, "e") });
+            out.push(keep(Node::GroupChr { ch, top, body: seq_of(e, "e") }, extra_pr(e, &["chr", "pos"])));
         }
-        "box" => out.push(Node::Boxed { border: false, body: seq_of(e, "e") }),
-        "borderBox" => out.push(Node::Boxed { border: true, body: seq_of(e, "e") }),
-        // Run/paragraph properties and the like carry no content.
-        "rPr" | "ctrlPr" => {}
+        "box" => out.push(keep(Node::Boxed { border: false, body: seq_of(e, "e") }, extra_pr(e, &[]))),
+        "borderBox" => out.push(keep(Node::Boxed { border: true, body: seq_of(e, "e") }, extra_pr(e, &[]))),
+        // A stray run-properties element carries no content.
+        "rPr" => {}
         _ => out.push(raw(e)),
     }
 }
 
-fn raw(e: &XEl) -> Node {
+fn raw_xml(e: &XEl) -> String {
     let mut s = String::new();
     xml::write_el(e, true, &mut s, 0);
-    Node::Raw(s)
+    s
+}
+
+fn raw(e: &XEl) -> Node {
+    Node::Raw(raw_xml(e))
+}
+
+/// Separate the second and later `m:oMath` of a document from what came before.
+fn join_omath(e: &XEl, m: &mut Math, seen: &mut usize) {
+    if is_math(e) && e.local() == "oMath" {
+        if *seen > 0 {
+            m.body.push(Node::Raw(OMATH_BREAK.to_string()));
+        }
+        *seen += 1;
+    }
 }
 
 /// Top level: wrapper elements that are not OMML (for example `a14:m`) are looked through.
-fn convert_top(e: &XEl, m: &mut Math, depth: usize) {
+fn convert_top(e: &XEl, m: &mut Math, depth: usize, seen: &mut usize) {
     if is_math(e) && e.local() == "oMathPara" {
         m.para = true;
         if let Some(jc) = val_of(e, "oMathParaPr", "jc") {
             m.jc = Some(jc);
         }
         for c in e.els() {
+            join_omath(c, m, seen);
             convert_el(c, &mut m.body);
         }
-    } else if is_math(e) || depth > crate::MAX_DEPTH {
+    } else if is_math(e) || depth > crate::XML_DEPTH {
+        join_omath(e, m, seen);
         convert_el(e, &mut m.body);
     } else {
         for c in e.els() {
-            convert_top(c, m, depth + 1);
+            convert_top(c, m, depth + 1, seen);
         }
     }
 }
@@ -213,33 +324,67 @@ fn convert_top(e: &XEl, m: &mut Math, depth: usize) {
 pub fn from_omml(xml_src: &str) -> Math {
     let roots = xml::parse(xml_src);
     let mut m = Math::default();
+    let mut seen = 0usize;
     for r in &roots {
-        convert_top(r, &mut m, 0);
+        convert_top(r, &mut m, 0, &mut seen);
     }
     m
 }
 
 // ---- writer -------------------------------------------------------------------------------
 
-fn val(out: &mut String, tag: &str, v: &str) {
+fn val_s(tag: &str, v: &str) -> (String, String) {
+    let mut out = String::new();
     out.push_str("<m:");
     out.push_str(tag);
     out.push_str(" m:val=\"");
-    xml::escape(v, out);
+    xml::escape(v, &mut out);
     out.push_str("\"/>");
+    (tag.to_string(), out)
 }
 
-fn run(out: &mut String, text: &str, style: Option<Style>) {
-    if text.is_empty() {
+fn val(out: &mut String, tag: &str, v: &str) {
+    out.push_str(&val_s(tag, v).1);
+}
+
+/// Merge generated property children with the preserved ones (preserved win on a name clash,
+/// they are never ones the tree models) in schema order. `always` writes the container even
+/// when it is empty.
+fn pr(out: &mut String, tag: &str, generated: Vec<(String, String)>, x: &Extra, always: bool) {
+    let mut items: Vec<(String, String)> = generated.into_iter().filter(|(k, _)| !x.pr.iter().any(|(xk, _)| xk == k)).collect();
+    items.extend(x.pr.iter().cloned());
+    if items.is_empty() && !always {
+        return;
+    }
+    let order = pr_order(tag);
+    items.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(order.len()));
+    out.push_str("<m:");
+    out.push_str(tag);
+    out.push('>');
+    for (_, xml) in &items {
+        out.push_str(xml);
+    }
+    out.push_str("</m:");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn run(out: &mut String, text: &str, style: Option<Style>, x: &Extra, force: bool) {
+    if text.is_empty() && !force {
         return;
     }
     out.push_str("<m:r>");
+    let mut pre = vec![];
     match style {
-        Some(Style::Plain) => out.push_str("<m:rPr><m:sty m:val=\"p\"/></m:rPr>"),
-        Some(Style::Bold) => out.push_str("<m:rPr><m:sty m:val=\"b\"/></m:rPr>"),
-        Some(Style::BoldItalic) => out.push_str("<m:rPr><m:sty m:val=\"bi\"/></m:rPr>"),
-        Some(Style::Normal) => out.push_str("<m:rPr><m:nor/></m:rPr>"),
+        Some(Style::Plain) => pre.push(val_s("sty", "p")),
+        Some(Style::Bold) => pre.push(val_s("sty", "b")),
+        Some(Style::BoldItalic) => pre.push(val_s("sty", "bi")),
+        Some(Style::Normal) => pre.push(("nor".to_string(), "<m:nor/>".to_string())),
         None => {}
+    }
+    pr(out, "rPr", pre, x, false);
+    for s in &x.side {
+        out.push_str(s);
     }
     out.push_str("<m:t xml:space=\"preserve\">");
     xml::escape(text, out);
@@ -261,161 +406,185 @@ fn write_seq(out: &mut String, s: &[Node], depth: usize) {
         return;
     }
     for n in s {
-        write_node(out, n, depth + 1);
+        write_node(out, n, depth + 1, &Extra::default());
     }
 }
 
-fn write_node(out: &mut String, n: &Node, depth: usize) {
+fn open(out: &mut String, tag: &str) {
+    out.push_str("<m:");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn close(out: &mut String, tag: &str) {
+    out.push_str("</m:");
+    out.push_str(tag);
+    out.push('>');
+}
+
+fn write_node(out: &mut String, n: &Node, depth: usize, x: &Extra) {
     match n {
-        Node::Text(t) => run(out, t, None),
-        Node::Styled { text, style } => run(out, text, Some(*style)),
+        Node::Props { extra, node } => {
+            // Bounded: `Props` wrappers are only built by the reader, one per element.
+            let mut inner = node.as_ref();
+            let mut ex = extra;
+            let mut guard = 0;
+            while let Node::Props { extra: e2, node: n2 } = inner {
+                if guard > 8 {
+                    break;
+                }
+                guard += 1;
+                inner = n2;
+                ex = e2;
+            }
+            write_node(out, inner, depth, ex)
+        }
+        Node::Text(t) => run(out, t, None, x, !x.is_empty()),
+        Node::Styled { text, style } => run(out, text, Some(*style), x, !x.is_empty()),
         Node::Frac { num, den } => {
-            out.push_str("<m:f>");
+            open(out, "f");
+            pr(out, "fPr", vec![], x, false);
             wrap(out, "num", num, depth);
             wrap(out, "den", den, depth);
-            out.push_str("</m:f>");
+            close(out, "f");
         }
         Node::Rad { deg, body } => {
-            out.push_str("<m:rad><m:radPr>");
-            if deg.is_none() {
-                val(out, "degHide", "1");
-            }
-            out.push_str("</m:radPr>");
+            open(out, "rad");
+            let pre = if deg.is_none() { vec![val_s("degHide", "1")] } else { vec![] };
+            pr(out, "radPr", pre, x, true);
             wrap(out, "deg", deg.as_deref().unwrap_or(&[]), depth);
             wrap(out, "e", body, depth);
-            out.push_str("</m:rad>");
+            close(out, "rad");
         }
         Node::Script { base, sub, sup } => match (sub, sup) {
             (None, None) => write_seq(out, base, depth),
             (None, Some(p)) => {
-                out.push_str("<m:sSup>");
+                open(out, "sSup");
+                pr(out, "sSupPr", vec![], x, false);
                 wrap(out, "e", base, depth);
                 wrap(out, "sup", p, depth);
-                out.push_str("</m:sSup>");
+                close(out, "sSup");
             }
             (Some(b), None) => {
-                out.push_str("<m:sSub>");
+                open(out, "sSub");
+                pr(out, "sSubPr", vec![], x, false);
                 wrap(out, "e", base, depth);
                 wrap(out, "sub", b, depth);
-                out.push_str("</m:sSub>");
+                close(out, "sSub");
             }
             (Some(b), Some(p)) => {
-                out.push_str("<m:sSubSup>");
+                open(out, "sSubSup");
+                pr(out, "sSubSupPr", vec![], x, false);
                 wrap(out, "e", base, depth);
                 wrap(out, "sub", b, depth);
                 wrap(out, "sup", p, depth);
-                out.push_str("</m:sSubSup>");
+                close(out, "sSubSup");
             }
         },
         Node::Nary { op, sub, sup, body } => {
-            out.push_str("<m:nary><m:naryPr>");
-            val(out, "chr", &op.to_string());
-            val(out, "limLoc", if matches!(op, '\u{222B}'..='\u{2233}') { "subSup" } else { "undOvr" });
+            open(out, "nary");
+            let opstr = if *op == '\0' { String::new() } else { op.to_string() };
+            let mut pre = vec![val_s("chr", &opstr), val_s("limLoc", if matches!(op, '\u{222B}'..='\u{2233}') { "subSup" } else { "undOvr" })];
             if sub.is_none() {
-                val(out, "subHide", "1");
+                pre.push(val_s("subHide", "1"));
             }
             if sup.is_none() {
-                val(out, "supHide", "1");
+                pre.push(val_s("supHide", "1"));
             }
-            out.push_str("</m:naryPr>");
+            pr(out, "naryPr", pre, x, true);
             wrap(out, "sub", sub.as_deref().unwrap_or(&[]), depth);
             wrap(out, "sup", sup.as_deref().unwrap_or(&[]), depth);
             wrap(out, "e", body, depth);
-            out.push_str("</m:nary>");
+            close(out, "nary");
         }
-        Node::Delim { open, close, sep, items } => {
-            out.push_str("<m:d><m:dPr>");
-            val(out, "begChr", open);
+        Node::Delim { open: o, close: c, sep, items } => {
+            open(out, "d");
+            let mut pre = vec![val_s("begChr", o)];
             if items.len() > 1 {
-                val(out, "sepChr", sep);
+                pre.push(val_s("sepChr", sep));
             }
-            val(out, "endChr", close);
-            out.push_str("</m:dPr>");
+            pre.push(val_s("endChr", c));
+            pr(out, "dPr", pre, x, true);
             if items.is_empty() {
-                out.push_str("<m:e/>");
+                wrap(out, "e", &[], depth);
             }
             for it in items {
                 wrap(out, "e", it, depth);
             }
-            out.push_str("</m:d>");
+            close(out, "d");
         }
         Node::Matrix { rows } => {
-            out.push_str("<m:m>");
+            open(out, "m");
+            pr(out, "mPr", vec![], x, false);
             for r in rows {
-                out.push_str("<m:mr>");
+                open(out, "mr");
                 for c in r {
                     wrap(out, "e", c, depth);
                 }
-                out.push_str("</m:mr>");
+                close(out, "mr");
             }
-            out.push_str("</m:m>");
+            close(out, "m");
         }
         Node::Func { name, body } => {
-            out.push_str("<m:func><m:fName>");
-            run(out, name, Some(Style::Plain));
-            out.push_str("</m:fName>");
+            open(out, "func");
+            pr(out, "funcPr", vec![], x, false);
+            open(out, "fName");
+            run(out, name, Some(Style::Plain), &Extra::default(), false);
+            close(out, "fName");
             wrap(out, "e", body, depth);
-            out.push_str("</m:func>");
+            close(out, "func");
         }
         Node::Accent { ch, body } => {
-            out.push_str("<m:acc><m:accPr>");
-            val(out, "chr", &ch.to_string());
-            out.push_str("</m:accPr>");
+            open(out, "acc");
+            pr(out, "accPr", vec![val_s("chr", &ch.to_string())], x, true);
             wrap(out, "e", body, depth);
-            out.push_str("</m:acc>");
+            close(out, "acc");
         }
         Node::Limit { lower, base, lim } => {
             let tag = if *lower { "limLow" } else { "limUpp" };
-            out.push_str("<m:");
-            out.push_str(tag);
-            out.push('>');
+            open(out, tag);
+            pr(out, if *lower { "limLowPr" } else { "limUppPr" }, vec![], x, false);
             wrap(out, "e", base, depth);
             wrap(out, "lim", lim, depth);
-            out.push_str("</m:");
-            out.push_str(tag);
-            out.push('>');
+            close(out, tag);
         }
         Node::EqArr { rows } => {
-            out.push_str("<m:eqArr>");
+            open(out, "eqArr");
+            pr(out, "eqArrPr", vec![], x, false);
             if rows.is_empty() {
-                out.push_str("<m:e/>");
+                wrap(out, "e", &[], depth);
             }
             for r in rows {
                 wrap(out, "e", r, depth);
             }
-            out.push_str("</m:eqArr>");
+            close(out, "eqArr");
         }
         Node::PreScript { sub, sup, base } => {
-            out.push_str("<m:sPre>");
+            open(out, "sPre");
+            pr(out, "sPrePr", vec![], x, false);
             wrap(out, "sub", sub, depth);
             wrap(out, "sup", sup, depth);
             wrap(out, "e", base, depth);
-            out.push_str("</m:sPre>");
+            close(out, "sPre");
         }
         Node::Bar { top, body } => {
-            out.push_str("<m:bar><m:barPr>");
-            val(out, "pos", if *top { "top" } else { "bot" });
-            out.push_str("</m:barPr>");
+            open(out, "bar");
+            pr(out, "barPr", vec![val_s("pos", if *top { "top" } else { "bot" })], x, true);
             wrap(out, "e", body, depth);
-            out.push_str("</m:bar>");
+            close(out, "bar");
         }
         Node::GroupChr { ch, top, body } => {
-            out.push_str("<m:groupChr><m:groupChrPr>");
-            val(out, "chr", &ch.to_string());
-            val(out, "pos", if *top { "top" } else { "bot" });
-            out.push_str("</m:groupChrPr>");
+            open(out, "groupChr");
+            pr(out, "groupChrPr", vec![val_s("chr", &ch.to_string()), val_s("pos", if *top { "top" } else { "bot" })], x, true);
             wrap(out, "e", body, depth);
-            out.push_str("</m:groupChr>");
+            close(out, "groupChr");
         }
         Node::Boxed { border, body } => {
             let tag = if *border { "borderBox" } else { "box" };
-            out.push_str("<m:");
-            out.push_str(tag);
-            out.push('>');
+            open(out, tag);
+            pr(out, if *border { "borderBoxPr" } else { "boxPr" }, vec![], x, false);
             wrap(out, "e", body, depth);
-            out.push_str("</m:");
-            out.push_str(tag);
-            out.push('>');
+            close(out, tag);
         }
         Node::Raw(s) => out.push_str(s),
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Extra;
 
 fn txt(s: &str) -> Seq {
     vec![Node::Text(s.to_string())]
@@ -82,7 +83,9 @@ fn omml_imports_word_style_and_keeps_unknown_raw() {
     let src = r#"<a14:m xmlns:a14="x"><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><a:rPr xmlns:a="y"/><m:t>x</m:t></m:r><m:phant><m:e><m:r><m:t>n</m:t></m:r></m:e></m:phant></m:oMath></m:oMathPara></a14:m>"#;
     let m = from_omml(src);
     assert_eq!(m.body.len(), 2);
-    assert_eq!(m.body[0], plain("x"));
+    // The `a:rPr` sibling of the run is preserved verbatim.
+    assert_eq!(m.body[0].bare(), &plain("x"));
+    assert!(matches!(&m.body[0], Node::Props { extra, .. } if extra.side == vec!["<a:rPr xmlns:a=\"y\"/>".to_string()]));
     match &m.body[1] {
         Node::Raw(r) => {
             assert!(r.starts_with("<m:phant"));
@@ -162,7 +165,11 @@ fn omml_run_styles_are_kept() {
             Node::Styled { text: "B".into(), style: Style::Bold },
             Node::Styled { text: " if ".into(), style: Style::Normal },
             Node::Styled { text: "Z".into(), style: Style::BoldItalic },
-            Node::Text("y".into()),
+            // `sty i` is not modelled: kept as a preserved property.
+            Node::Props {
+                extra: Extra { pr: vec![("sty".into(), "<m:sty m:val=\"i\"/>".into())], side: vec![] },
+                node: Box::new(Node::Text("y".into())),
+            },
         ]
     );
     let out = to_omml(&m);
@@ -196,7 +203,7 @@ fn omml_infallible_on_garbage() {
     let _ = from_omml("<m:oMath><m:f><m:num>");
     let deep = "<m:e>".repeat(500);
     let _ = from_omml(&format!("<m:oMath>{deep}"));
-    let m = from_omml("<m:oMath xmlns:m=\"q\"><m:r><m:t>a&amp;b&#233;</m:t></m:r></m:oMath>");
+    let m = from_omml(&format!("<m:oMath xmlns:m=\"{NS}\"><m:r><m:t>a&amp;b&#233;</m:t></m:r></m:oMath>"));
     assert_eq!(m.body, txt("a&bé"));
 }
 
@@ -663,7 +670,160 @@ fn namespace_bomb_is_bounded() {
 
 #[test]
 fn raw_keeps_used_inherited_namespace_only() {
-    let x = r#"<m:oMath xmlns:m="M" xmlns:q="Q" xmlns:u="U"><q:thing a="1"/></m:oMath>"#;
+    let x = r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:q="Q" xmlns:u="U"><q:thing a="1"/></m:oMath>"#;
     let out = to_omml(&from_omml(x));
     assert!(out.contains(r#"xmlns:q="Q""#) && !out.contains("xmlns:u="), "{out}");
+}
+
+// ---- property preservation (M-eq.2c) -------------------------------------------------------
+
+fn omml(inner: &str) -> String {
+    format!(r#"<m:oMath xmlns:m="{NS}" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{inner}</m:oMath>"#)
+}
+
+/// Parse, emit, and require the emitted form to contain every fragment and to be a fixed point.
+fn keeps(inner: &str, fragments: &[&str]) {
+    let m = from_omml(&omml(inner));
+    let out = to_omml(&m);
+    for f in fragments {
+        assert!(out.contains(f), "lost `{f}` in {out}");
+    }
+    let again = from_omml(&out);
+    assert_eq!(again, m, "tree changed on second pass");
+    assert_eq!(to_omml(&again), out, "bytes changed on second pass");
+}
+
+#[test]
+fn edit_keeps_fraction_type_and_ctrlpr() {
+    let ctrl = r#"<m:ctrlPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/><w:i/></w:rPr></m:ctrlPr>"#;
+    for ty in ["lin", "skw", "noBar"] {
+        let src = format!(
+            r#"<m:f><m:fPr><m:type m:val="{ty}"/>{ctrl}</m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>"#
+        );
+        let want = format!(r#"<m:type m:val="{ty}"/>"#);
+        keeps(&src, &[&want, r#"<w:rFonts w:ascii="Cambria Math""#, "<w:i/>"]);
+    }
+    // After an edit of the slots the properties stay.
+    let mut m = from_omml(&omml(&format!(
+        r#"<m:f><m:fPr><m:type m:val="lin"/>{ctrl}</m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>"#
+    )));
+    if let Some(Node::Props { node, .. }) = m.body.first_mut()
+        && let Node::Frac { num, .. } = node.as_mut()
+    {
+        *num = vec![Node::Text("zz".into())];
+    }
+    let out = to_omml(&m);
+    assert!(out.contains(r#"<m:type m:val="lin"/>"#) && out.contains(">zz<"), "{out}");
+}
+
+#[test]
+fn edit_keeps_script_lit_and_br_in_runs() {
+    keeps(
+        r#"<m:r><m:rPr><m:scr m:val="double-struck"/><m:sty m:val="p"/></m:rPr><m:t>R</m:t></m:r><m:r><m:t>x</m:t></m:r>"#,
+        &[r#"<m:scr m:val="double-struck"/>"#],
+    );
+    // The double-struck R does not merge into the plain neighbour.
+    let m = from_omml(&omml(r#"<m:r><m:rPr><m:scr m:val="double-struck"/></m:rPr><m:t>R</m:t></m:r><m:r><m:t>x</m:t></m:r>"#));
+    assert_eq!(m.body.len(), 2);
+    keeps(r#"<m:r><m:rPr><m:lit/></m:rPr><m:t>sin</m:t></m:r>"#, &["<m:lit/>"]);
+    keeps(r#"<m:r><m:rPr><m:brk m:alnAt="1"/></m:rPr><m:t>a</m:t></m:r>"#, &["<m:brk"]);
+    keeps(r#"<m:r><m:rPr><m:br m:alnAt="1"/></m:rPr><m:t></m:t></m:r>"#, &["<m:br m:alnAt=\"1\"/>"]);
+    keeps(r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math"/><w:b/></w:rPr><m:t>q</m:t></m:r>"#, &[r#"<w:rFonts w:ascii="Cambria Math"/>"#, "<w:b/>"]);
+}
+
+#[test]
+fn edit_keeps_grow_shp_limloc_and_matrix_props() {
+    keeps(
+        r#"<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/><m:grow m:val="1"/><m:shp m:val="match"/></m:dPr><m:e><m:r><m:t>a</m:t></m:r></m:e></m:d>"#,
+        &["<m:grow", "<m:shp"],
+    );
+    keeps(
+        r#"<m:nary><m:naryPr><m:chr m:val="∑"/><m:limLoc m:val="subSup"/><m:grow m:val="1"/></m:naryPr><m:sub/><m:sup/><m:e/></m:nary>"#,
+        &[r#"<m:limLoc m:val="subSup"/>"#, "<m:grow"],
+    );
+    keeps(
+        r#"<m:m><m:mPr><m:baseJc m:val="top"/><m:mcs><m:mc><m:mcPr><m:count m:val="2"/><m:mcJc m:val="center"/></m:mcPr></m:mc></m:mcs></m:mPr><m:mr><m:e/><m:e/></m:mr></m:m>"#,
+        &["<m:baseJc", "<m:mcs>"],
+    );
+    keeps(
+        r#"<m:groupChr><m:groupChrPr><m:chr m:val="⏞"/><m:pos m:val="top"/><m:vertJc m:val="bot"/></m:groupChrPr><m:e/></m:groupChr>"#,
+        &["<m:vertJc"],
+    );
+    keeps(r#"<m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/></m:borderBoxPr><m:e/></m:borderBox>"#, &["<m:hideTop"]);
+    keeps(r#"<m:sSup><m:sSupPr><m:ctrlPr><w:rPr><w:i/></w:rPr></m:ctrlPr></m:sSupPr><m:e/><m:sup/></m:sSup>"#, &["<w:i/>"]);
+}
+
+#[test]
+fn schema_order_of_merged_properties() {
+    let m = from_omml(&omml(
+        r#"<m:nary><m:naryPr><m:chr m:val="∑"/><m:grow m:val="1"/><m:ctrlPr><w:rPr><w:i/></w:rPr></m:ctrlPr></m:naryPr><m:sub/><m:sup/><m:e/></m:nary>"#,
+    ));
+    let out = to_omml(&m);
+    let at = |n: &str| out.find(n).unwrap_or(usize::MAX);
+    assert!(at("<m:chr") < at("<m:limLoc") && at("<m:limLoc") < at("<m:grow") && at("<m:grow") < at("<m:ctrlPr"), "{out}");
+}
+
+#[test]
+fn empty_delimiter_and_eqarr_are_idempotent() {
+    keeps("<m:d><m:dPr><m:begChr m:val=\"(\"/></m:dPr></m:d>", &[]);
+    keeps("<m:eqArr/>", &[]);
+    let m = from_omml(&omml("<m:d/>"));
+    assert!(matches!(m.body.as_slice(), [Node::Delim { items, .. }] if items.len() == 1));
+}
+
+#[test]
+fn reading_keys_on_namespace_uri_not_prefix() {
+    let x = format!(
+        r#"<mm:oMath xmlns:mm="{NS}"><mm:f><mm:num><mm:r><mm:t>a</mm:t></mm:r></mm:num><mm:den><mm:r><mm:t>b</mm:t></mm:r></mm:den></mm:f></mm:oMath>"#
+    );
+    let m = from_omml(&x);
+    assert_eq!(to_linear(&m), "a/b");
+    // Default namespace still works, and an `m` prefix bound to something else is not math.
+    let d = from_omml(&format!(r#"<oMath xmlns="{NS}"><r><t>z</t></r></oMath>"#));
+    assert_eq!(to_linear(&d), "z");
+    let other = from_omml(r#"<m:oMath xmlns:m="urn:other"><m:r><m:t>z</m:t></m:r></m:oMath>"#);
+    assert!(other.body.iter().all(|n| matches!(n, Node::Raw(_))));
+}
+
+#[test]
+fn nary_without_operator_stays_without() {
+    let m = from_omml(&omml(r#"<m:nary><m:naryPr><m:chr m:val=""/></m:naryPr><m:sub/><m:sup/><m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>"#));
+    assert!(matches!(m.body.first().map(Node::bare), Some(Node::Nary { op: '\0', .. })));
+    let out = to_omml(&m);
+    assert!(out.contains(r#"<m:chr m:val=""/>"#) && !out.contains('∫'), "{out}");
+    assert_eq!(from_omml(&out), m);
+    assert!(!to_linear(&m).contains('\0'));
+}
+
+#[test]
+fn several_omath_in_one_para_keep_a_separator() {
+    let x =
+        format!(r#"<m:oMathPara xmlns:m="{NS}"><m:oMath><m:r><m:t>a</m:t></m:r></m:oMath><m:oMath><m:r><m:t>b</m:t></m:r></m:oMath></m:oMathPara>"#);
+    let m = from_omml(&x);
+    assert_ne!(to_linear(&m), "ab");
+    let out = to_omml(&m);
+    assert_eq!(out.matches("<m:oMath>").count() + out.matches("<m:oMath ").count(), 2, "{out}");
+    assert_eq!(from_omml(&out), m);
+}
+
+#[test]
+fn invalid_xml_characters_never_reach_output() {
+    let m = Math::new(vec![Node::Text("a\u{FFFE}b\u{0}c\u{1}d\u{FDD0}e".into())]);
+    let out = to_omml(&m);
+    assert!(out.contains(">abcde<"), "{out:?}");
+    let back = from_omml(&format!("<m:oMath xmlns:m=\"{NS}\"><m:r><m:t>x&#0;y&#xFFFE;z</m:t></m:r></m:oMath>"));
+    assert_eq!(back.body, txt("xyz"));
+    assert_eq!(from_omml(&to_omml(&back)), back);
+}
+
+#[test]
+fn nesting_to_the_math_depth_cap_is_not_truncated() {
+    let mut inner = String::from("<m:r><m:t>x</m:t></m:r>");
+    for _ in 0..40 {
+        inner = format!("<m:f><m:num>{inner}</m:num><m:den/></m:f>");
+    }
+    let m = from_omml(&omml(&inner));
+    let out = to_omml(&m);
+    assert_eq!(out.matches("<m:f>").count(), 40);
+    assert_eq!(from_omml(&out), m);
 }

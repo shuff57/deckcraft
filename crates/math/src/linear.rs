@@ -170,7 +170,8 @@ fn node_depth(n: &Node, cap: usize) -> usize {
     }
     let none: &[Node] = &[];
     let mut kids: Vec<&[Node]> = Vec::new();
-    match n {
+    match n.bare() {
+        Node::Props { .. } => {}
         Node::Text(_) | Node::Styled { .. } | Node::Raw(_) => {}
         Node::Frac { num, den } => kids.extend([num.as_slice(), den.as_slice()]),
         Node::Rad { deg, body } => kids.extend([deg.as_deref().unwrap_or(none), body.as_slice()]),
@@ -1188,7 +1189,7 @@ fn esc(s: &str) -> String {
 
 /// Would the node, printed right after an unparenthesised denominator, fuse with it?
 fn starts_alnum(n: Option<&Node>, depth: usize) -> bool {
-    match n {
+    match n.map(Node::bare) {
         Some(Node::Text(t)) | Some(Node::Styled { text: t, .. }) => t.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '.'),
         Some(Node::Func { .. }) | Some(Node::Limit { .. }) => true,
         Some(Node::Script { base, .. }) if depth < MAX_DEPTH => starts_alnum(base.first(), depth + 1),
@@ -1234,7 +1235,8 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
     }
     let d = depth + 1;
     for (i, n) in s.iter().enumerate() {
-        match n {
+        match n.bare() {
+            Node::Props { .. } => {}
             Node::Text(t) => out.push_str(&esc(t)),
             Node::Styled { text, .. } => out.push_str(&esc(text)),
             Node::Frac { num, den } => {
@@ -1264,7 +1266,9 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
                 limits(out, sub, sup, d);
             }
             Node::Nary { op, sub, sup, body } => {
-                out.push(*op);
+                if *op != '\0' {
+                    out.push(*op);
+                }
                 limits(out, sub, sup, d);
                 out.push_str(&format!("({})", lin(body, d)));
             }
@@ -1328,6 +1332,7 @@ fn seq(out: &mut String, s: &Seq, depth: usize) {
                     out.push(*ch);
                 }
             },
+            Node::Raw(src) if src == crate::OMATH_BREAK => out.push(' '),
             Node::Raw(src) => {
                 let t = raw_text(src);
                 if t.is_empty() {
