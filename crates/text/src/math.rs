@@ -205,7 +205,7 @@ fn gap(prev: Class, next: Class, script: bool) -> f64 {
     // A little tighter than TeX's 4/18 and 5/18 (the serif face has wide side bearings), and a
     // small space kept in script size so "1+x" in a script-size denominator does not run together.
     let med = if script { 3.0 / 18.0 } else { 4.0 / 18.0 };
-    let thick = if script { 3.6 / 18.0 } else { 5.0 / 18.0 };
+    let thick = if script { 0.0 } else { 5.0 / 18.0 };
     let thin = 3.0 / 18.0;
     match (prev, next) {
         (Class::None, _) => 0.0,
@@ -709,7 +709,7 @@ impl Lay {
     fn radical(&self, body: MathBox, deg: Option<MathBox>, sz: f64) -> MathBox {
         let t = self.hbar(sz);
         // TeX clearance under the bar, so nested bars stay visibly apart.
-        let bar_top = body.asc + 0.17 * sz + t;
+        let bar_top = body.asc + 0.22 * sz + t;
         let bottom = body.desc + 0.05 * sz;
         let total = bar_top + bottom;
         let kern_in = 0.1 * sz;
@@ -719,7 +719,7 @@ impl Lay {
         let top = -bar_top;
         let left = 0.04 * sz + t;
         // The check mark grows with the root: its down stroke is about half the total height.
-        let tall = (0.5 * total).max(0.5 * sz).min(total * 0.75);
+        let tall = (0.62 * total).max(0.6 * sz).min(total * 0.8);
         let hook_y = bottom - tall;
         let c0 = (pre + left, hook_y + 0.05 * sz);
         let c1 = (c0.0 + 0.09 * sz, hook_y);
@@ -729,18 +729,14 @@ impl Lay {
         let end_body = c3.0 + 0.1 * sz;
         let bw = body.w;
         let end = end_body + bw + 0.03 * sz;
-        let mut line = BezPath::new();
-        line.move_to(c0);
-        line.line_to(c1);
-        line.line_to(c2);
-        line.line_to(c3);
-        line.line_to((end, c3.1));
-        let st = kurbo::Stroke::new(t)
-            .with_join(kurbo::Join::Miter)
-            .with_miter_limit(6.0)
-            .with_start_cap(kurbo::Cap::Round)
-            .with_end_cap(kurbo::Cap::Butt);
-        let sign = kurbo::stroke(line.elements().iter().copied(), &st, &kurbo::StrokeOpts::default(), 0.02);
+        // Thin tick, heavy down stroke, thin up stroke and bar: the contrast of a typeset radical.
+        let heavy = t * 2.6;
+        let c2 = (c2.0, c2.1 - heavy * 0.6);
+        let mut sign = BezPath::new();
+        add_segment(&mut sign, c0, c1, t * 0.9, true);
+        add_segment(&mut sign, c1, c2, heavy, false);
+        add_segment(&mut sign, c2, c3, t, true);
+        add_segment(&mut sign, (c3.0 - t * 0.3, c3.1), (end, c3.1), t, false);
         let mut out = MathBox::default();
         out.path(sign);
         if let Some(d) = deg {
@@ -817,7 +813,7 @@ impl Lay {
             let dy = bdesc + gap + b.asc;
             out.put(b, (w - bwid) / 2.0, dy);
         }
-        out.w = w;
+        out.w = w + 0.1 * sz;
         out
     }
 
@@ -894,9 +890,9 @@ impl Lay {
                 // stem of `|` the weight; taller shapes only deepen the belly slowly.
                 let (gw, gh) = self.ink_em('(').unwrap_or((0.2, 0.9));
                 let grow = (target / (gh * sz).max(1e-6) - 1.0).clamp(0.0, 4.0);
-                let thick = self.stem(sz) * 1.15;
-                let tip = (thick * 0.3).max(0.35);
-                let bulge = ((gw * sz - tip).max(0.07 * sz) * (1.0 + 0.12 * grow)).min(0.3 * sz);
+                let thick = self.stem(sz) * 1.7;
+                let tip = (thick * 0.25).max(0.4);
+                let bulge = ((gw * sz - tip).max(0.09 * sz) * (1.25 + 0.15 * grow)).min(0.34 * sz);
                 let wid = bulge + tip;
                 let x = if open { pad + wid } else { pad };
                 b.path(paren_path(open, x, top, bot, bulge, thick, tip));
@@ -904,7 +900,7 @@ impl Lay {
             }
             '{' | '}' => {
                 let open = c == '{';
-                let sw = self.stem(sz) * 0.9;
+                let sw = self.stem(sz) * 1.3;
                 let wid = 0.3 * sz;
                 let (mid, q) = ((top + bot) / 2.0, (target * 0.12).min(0.3 * sz).max(0.12 * sz));
                 // Centre line in a box of width `wid`, drawn for `{` and mirrored for `}`.
@@ -926,7 +922,7 @@ impl Lay {
             }
             '\u{27E8}' | '\u{27E9}' | '\u{2329}' | '\u{232A}' => {
                 let open = matches!(c, '\u{27E8}' | '\u{2329}');
-                let sw = self.stem(sz).max(0.4);
+                let sw = self.stem(sz).max(0.4) * 1.4;
                 let wid = (0.12 * sz + 0.1 * target).min(0.4 * sz);
                 let (a, z) = if open { (pad + wid, pad) } else { (pad, pad + wid) };
                 let mid = (top + bot) / 2.0;
@@ -962,7 +958,7 @@ impl Lay {
             }
             Some(self.rule_delim(c, target, sz).or_else(|| self.path_delim(c, target, sz)).unwrap_or_else(|| self.stretch(c, target, sz)))
         };
-        let mut parts = vec![];
+        let mut parts = vec![MathBox::space(0.04 * sz)];
         if let Some(o) = make(open) {
             parts.push(o);
             parts.push(MathBox::space(0.05 * sz));
@@ -982,12 +978,13 @@ impl Lay {
             parts.push(MathBox::space(0.05 * sz));
             parts.push(c);
         }
+        parts.push(MathBox::space(0.03 * sz));
         MathBox::row(parts)
     }
 
     /// Delimiters drawn as rules (brackets, floors, ceilings, bars): crisp and as tall as asked.
     fn rule_delim(&self, c: char, target: f64, sz: f64) -> Option<MathBox> {
-        let t = self.stem(sz);
+        let t = self.stem(sz) * 1.35;
         let arm = 0.28 * sz;
         let pad = 0.06 * sz;
         let (top, bot) = (-self.axis(sz) - target / 2.0, -self.axis(sz) + target / 2.0);
