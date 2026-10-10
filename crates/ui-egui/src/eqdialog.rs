@@ -321,6 +321,15 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
             pos2(origin.x + r.x1 as f32 * k, origin.y + r.y1 as f32 * k),
         )
     };
+    // The active place, tinted like MathLive's active placeholder: empty slots become a
+    // visible box, filled ones a soft band behind their content. The top level stays plain.
+    if !st.ed.caret().path.is_empty()
+        && let Some(r) = cv.layout.row_rect(&st.ed.caret().path)
+    {
+        let r = to_screen(r).expand2(vec2(2.5, 1.0));
+        painter.rect_filled(r, 2.5, t.accent.gamma_multiply(0.13));
+        painter.rect_stroke(r, 2.5, egui::Stroke::new(1.0, t.accent.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+    }
     // Selection under the glyphs.
     if let Some((a, b)) = st.ed.selection()
         && let Some(r) = cv.layout.span_rect(&st.ed.caret().path, a, b)
@@ -341,7 +350,11 @@ fn canvas(ui: &mut Ui, st: &mut EqState) {
     if focused {
         let on = now - st.touched < BLINK || (((now - st.touched) / BLINK) as u64).is_multiple_of(2);
         if on && let Some(r) = cv.layout.caret_rect(st.ed.caret()) {
-            let r = to_screen(r);
+            let mut r = to_screen(r);
+            // Keep the caret off a radical's bar or a bracket at the start of a place.
+            if st.ed.caret().pos == 0 && !st.ed.caret().path.is_empty() {
+                r = r.translate(vec2(2.0 * k.max(0.5), 0.0));
+            }
             painter.line_segment([pos2(r.min.x, r.min.y), pos2(r.min.x, r.max.y)], egui::Stroke::new(1.6, t.accent));
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));

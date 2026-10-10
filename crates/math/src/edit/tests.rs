@@ -687,3 +687,37 @@ fn operators_leave_a_filled_exponent_or_subscript() {
     // Limits of a big operator are not scripts: `=` stays in the limit.
     assert_eq!(typed("sumi=1").caret().path, vec![(0, 0)], "the lower limit keeps the =");
 }
+
+#[test]
+fn a_single_digit_exponent_ends_at_the_next_term() {
+    let e = typed("mv^2/2");
+    assert!(matches!(e.math().body.first(), Some(Node::Frac { .. })), "{}", lin(&e));
+    assert_eq!(e.caret().path.len(), 1, "caret in the denominator");
+    let e = typed("x^2sin x");
+    assert_eq!(e.math().body.len(), 2, "{}", lin(&e));
+    assert!(matches!(e.math().body.get(1), Some(Node::Func { .. })));
+    let e = typed("2^10");
+    assert_eq!(lin(&e), "2^10");
+    assert_eq!(e.caret().path.len(), 1, "multi-digit exponent keeps going");
+}
+
+#[test]
+fn letters_keep_going_in_an_exponent() {
+    let e = typed("e^ipi");
+    assert_eq!(lin(&e), "e^(iπ)");
+    assert_eq!(e.caret().path.len(), 1);
+    let e = typed("x^n+1");
+    assert_eq!(lin(&e), "x^(n+1)");
+    assert_eq!(e.caret().path.len(), 1, "operators stay in a letter exponent");
+    let e = typed("2^n-1");
+    assert_eq!(lin(&e), "2^(n−1)");
+}
+
+#[test]
+fn a_parenthesised_exponent_is_the_group_itself() {
+    let e = typed("x^(n+1)");
+    let Some(Node::Script { sup: Some(s), .. }) = e.math().body.first() else { panic!("no script") };
+    assert!(s.iter().all(|n| !matches!(n, Node::Delim { .. })), "no doubled fence");
+    assert!(e.caret().path.is_empty(), "closing the group ends the exponent");
+    assert_eq!(lin(&e), "x^(n+1)");
+}

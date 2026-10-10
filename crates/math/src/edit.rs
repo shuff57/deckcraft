@@ -632,6 +632,16 @@ impl Editor {
 
     fn type_char_raw(&mut self, c: char) {
         self.fix();
+        // `x^2` ends after its digits when anything but another digit, `.`, `^` or `_` follows
+        // (`mv^2/2` is a fraction of `mv^2`, `x^2sin x` is `x^2` times `sin x`).
+        if !(c.is_ascii_digit() || matches!(c, '.' | '^' | '_') || c.is_whitespace() || c.is_control())
+            && self.selection().is_none()
+            && self.script_slot_here()
+            && self.caret.pos == self.len_here()
+            && self.slot_is_digits()
+        {
+            self.exit_script_slot();
+        }
         match c {
             '^' => self.script(true),
             '_' => self.script(false),
@@ -730,13 +740,24 @@ impl Editor {
             }
             if self.func_here().is_some() {
                 self.leave_right();
-            } else if self.script_slot_here() {
-                if let Some((i, _)) = self.caret.path.pop() {
-                    self.caret.pos = start_of(self.seq(), i) + 1;
-                }
+            } else if self.script_slot_here() && self.slot_is_digits() {
+                self.exit_script_slot();
             } else {
                 return;
             }
+        }
+    }
+
+    /// The script slot the caret is in holds only digits (`x^2`): the next term ends it.
+    fn slot_is_digits(&self) -> bool {
+        let cls = unit_chars(self.seq());
+        !cls.is_empty() && cls.iter().all(|c| matches!(c, Some(d) if d.is_ascii_digit() || *d == '.'))
+    }
+
+    /// Step out of the script slot the caret is in, to just after the script.
+    fn exit_script_slot(&mut self) {
+        if let Some((i, _)) = self.caret.path.pop() {
+            self.caret.pos = start_of(self.seq(), i) + 1;
         }
     }
 
@@ -819,7 +840,9 @@ impl Editor {
     fn unwrap_frac_paren(&mut self) {
         let Some(&(pi, _)) = self.caret.path.last() else { return };
         let parent = self.caret.path.get(..self.caret.path.len() - 1).and_then(|p| seq_at(&self.math.body, p));
-        if !parent.and_then(|s| s.get(pi)).is_some_and(|n| matches!(n.bare(), Node::Frac { .. })) {
+        let node = parent.and_then(|s| s.get(pi)).map(Node::bare);
+        let in_script = self.script_slot_here();
+        if !matches!(node, Some(Node::Frac { .. })) && !in_script {
             return;
         }
         if let Some(seq) = self.seq_mut() {
@@ -827,6 +850,10 @@ impl Editor {
             *seq = unwrap_paren(term);
         }
         self.caret.pos = self.len_here();
+        // `x^(n+1)`: the exponent is the group, so closing it also ends the exponent.
+        if in_script {
+            self.exit_script_slot();
+        }
     }
 
     /// Insert a symbol from the palette, replacing the selection. No name conversion.
@@ -1045,7 +1072,8 @@ impl Editor {
         if self.convert_word(&run, pos) {
             return;
         }
-        let suffix = || GREEK.iter().filter(|(n, _)| n.len() >= 4 && run.ends_with(n)).max_by_key(|(n, _)| n.len());
+        let short_ok = run.len() == 3 && run.ends_with("pi");
+        let suffix = || GREEK.iter().filter(|(n, _)| (n.len() >= 4 || (short_ok && *n == "pi")) && run.ends_with(n)).max_by_key(|(n, _)| n.len());
         let exact = GREEK.iter().find(|(n, _)| *n == run);
         if let Some((name, sym)) = exact.or_else(suffix) {
             let n = name.chars().count();
