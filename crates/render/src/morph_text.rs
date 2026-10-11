@@ -219,7 +219,11 @@ pub(crate) fn draw(
         for d in &l.decos {
             ctx.set_transform(place);
             ctx.set_paint(color(d.color, alpha));
-            ctx.fill_rect(&d.rect);
+            // Equation radicals, brackets and big operators are shapes, not boxes.
+            match &d.path {
+                Some(p) => ctx.fill_path(p),
+                None => ctx.fill_rect(&d.rect),
+            }
         }
     }
 }
